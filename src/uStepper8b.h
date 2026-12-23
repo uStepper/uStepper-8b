@@ -636,11 +636,14 @@ public:
 
 	/** Compliant spring state (see COMPLIANT mode). */
 	volatile float compliantTargetPosition = 0.0f; // steps, absolute from home
-	volatile float compliantStiffness = 20.0f;     // percent of max run-current torque per degree
+	volatile float compliantStiffness = 5.0f;      // percent of max run-current torque per degree
 	volatile float compliantTorqueLimit = 100.0f;  // percent of max run-current torque
 	volatile float compliantMaxLoadAngle = 60.0f;  // electrical degrees
-	float compliantKickTorque = 25.0f;             // stiction break assist, percent of run-current torque
-	float compliantKickError = 3.0f;               // only kick near the target, degrees
+	float compliantDampingTime = 0.012f;           // s, velocity damping = stiffness * dampingTime
+	volatile float compliantRotorVelocity = 0.0f;  // filtered rotor speed in CW frame, deg/s
+	volatile float compliantStictionAssist = 0.0f; // ramped static-friction assist torque, % run current
+	float compliantKickTorque = 25.0f;             // legacy unused (superseded by ramped assist)
+	float compliantKickError = 8.0f;               // legacy unused (superseded by ramped assist)
 	uint8_t compliantRunCurrent = 40;
 	uint8_t compliantHoldCurrent = 15;
 	uint8_t compliantRunCS = 12;                   // TMC22xx current scale code (IRUN)
@@ -952,6 +955,13 @@ public:
 
 	/** Set spring stiffness in percent of maximum torque per degree of error. */
 	void setCompliantStiffness(float percentPerDegree);
+
+	/** Set velocity damping as a time constant in seconds (0 disables damping).
+	 *  Damping torque opposes shaft velocity with stiffness * dampingTime. */
+	void setCompliantDampingTime(float seconds);
+
+	/** Return the filtered rotor velocity in deg/s (positive = CW). */
+	float getCompliantVelocity(void);
 
 	/** Set the maximum spring torque in percent of maximum torque (0..100). */
 	void setCompliantTorqueLimit(float percent);

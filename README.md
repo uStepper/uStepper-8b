@@ -1,10 +1,11 @@
 # uStepper 8b
 
-The uStepper 8b library provides smooth second-order motion profiling, encoder
-feedback, closed-loop PID position control, stall detection/homing, drop-in
-step/direction operation with EEPROM-stored tuning and RC servo outputs for the
-uStepper 8b board (ATmega328PB + TMC2208/TMC2209 + AS5600). Tested with Arduino
-IDE 2.3.7.
+The uStepper 8b library (version 1.1.0) provides smooth second-order motion
+profiling, microstepping configuration, encoder feedback, closed-loop PID
+position control, torque-limited compliant position, stall detection/homing,
+drop-in step/direction operation with EEPROM-stored tuning and RC servo
+outputs for the uStepper 8b board (ATmega328PB + TMC2208/TMC2209 + AS5600).
+Tested with Arduino IDE 2.3.7.
 
 **[uStepper 8b Technical Manual](https://ustepper.com/docs/ustepper8b/html/index.html)** ·
 [Getting started](https://ustepper.com/docs/ustepper8b/html/getting-started/index.html) ·
@@ -26,11 +27,12 @@ dark mode.
 | Stop the motor, hold position or set currents | [Stop, hold & current](https://ustepper.com/docs/ustepper8b/html/guides/stop-and-hold.html) |
 | Read the encoder, check the magnet or detect stalls | [Encoder & PID](https://ustepper.com/docs/ustepper8b/html/concepts/encoder-and-pid.html) · [Read feedback & detect stalls](https://ustepper.com/docs/ustepper8b/html/guides/feedback-and-stalls.html) |
 | Use closed-loop PID position control | [Tune PID position control](https://ustepper.com/docs/ustepper8b/html/guides/pid-tuning.html) |
+| Hold position with a torque limit that yields when pushed | [Compliant position](https://ustepper.com/docs/ustepper8b/html/concepts/compliant-position.html) - [Tune compliant position](https://ustepper.com/docs/ustepper8b/html/guides/compliant-position.html) - [Compliant controller in detail](https://ustepper.com/docs/ustepper8b/html/reference/compliant-control.html) |
 | Use the board as a step-stick replacement | [Use drop-in mode](https://ustepper.com/docs/ustepper8b/html/guides/drop-in.html) · [EEPROM & drop-in CLI](https://ustepper.com/docs/ustepper8b/html/reference/eeprom-and-cli.html) |
 | Drive RC servos from a digital pin | [Servo outputs](https://ustepper.com/docs/ustepper8b/html/concepts/servo-outputs.html) · [Drive RC servos](https://ustepper.com/docs/ustepper8b/html/guides/rc-servo.html) |
 | Look up an API method, unit, constant or state code | [API reference](https://ustepper.com/docs/ustepper8b/html/reference/api/index.html) · [Constants, units & codes](https://ustepper.com/docs/ustepper8b/html/reference/constants-and-codes.html) |
 | Browse complete, runnable sketches | [Example gallery](https://ustepper.com/docs/ustepper8b/html/reference/examples/index.html) |
-| Fix an upload, magnet, PID or drop-in problem | [Troubleshooting](https://ustepper.com/docs/ustepper8b/html/troubleshooting.html) |
+| Fix an upload, magnet, PID, compliant or drop-in problem | [Troubleshooting](https://ustepper.com/docs/ustepper8b/html/troubleshooting.html) |
 | See what changed in a release | [Release notes](https://ustepper.com/docs/ustepper8b/html/releases.html) |
 
 ## Quick start
@@ -99,14 +101,14 @@ sketch starts. To change it, reset with a different `setup()` call.
 |---|---|---|
 | [`NORMAL`](https://ustepper.com/docs/ustepper8b/html/concepts/control-modes.html) | Simple moves, speed control, sensorless homing with stall detection | Default open-loop second-order motion profile. The encoder is sampled for position readout and stall detection, but does not correct the motion |
 | [`PID`](https://ustepper.com/docs/ustepper8b/html/guides/pid-tuning.html) | Closed-loop position control and holding under load | Encoder feedback corrects the profile target at 500 Hz. Uses the P and I gains; the D term is stored but not applied in the current release |
-| [`COMPLIANT`](Examples/02_Control/CompliantPosition/CompliantPosition.ino) | Compliant spring position hold, e.g. a shaft that yields under external force and returns when released | Load-angle spring using step/dir and the AS5600; bounded torque, automatic run/hold current switching and a small stiction-break assist. Not the S32 direct-current/vector controller |
+| [`COMPLIANT`](https://ustepper.com/docs/ustepper8b/html/guides/compliant-position.html) | Compliant spring position hold, e.g. a shaft that yields under external force and returns when released | Load-angle spring using step/dir and the AS5600; bounded torque, velocity damping, automatic run/hold current switching, a ramped stiction-break assist and bounded current-off recovery freewheel. Call `compliantService()` in `loop()`. Same tuning command names as the S32. Not the S32 direct-current/vector controller |
 | [`DROPIN`](https://ustepper.com/docs/ustepper8b/html/guides/drop-in.html) | Replacing a step-stick on an existing 3D-printer or CNC controller | External STEP/DIR/ENABLE signals drive the closed-loop correction. Motion API calls are ignored; gains/currents/invert are stored in EEPROM and edited through the serial CLI |
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `src/` | Library sources: `uStepper8b` (motion, PID, stall, drop-in CLI), `uStepperEncoder` (AS5600), `Tmc22xx` driver, `uStepperServo`, `i2cMaster`, the assembly step generator `stepGenerator.S` and the `uStepperSLite.h` compatibility header |
+| `src/` | Library sources: `uStepper8b` (motion, PID, compliant controller, stall, drop-in CLI), `uStepperEncoder` (AS5600), `Tmc22xx` driver (with UART read-back, verified microstepping and torque-mode setup), `uStepperServo`, `i2cMaster`, the assembly step generator `stepGenerator.S`, the cycle-exact TMC software UART `tmcUart.S` and the `uStepperSLite.h` compatibility header |
 | `Examples/` | Nine example sketches grouped into `01_Basics`, `02_Control`, `03_Applications` and `04_Advanced` (see below and the [example gallery](https://ustepper.com/docs/ustepper8b/html/reference/examples/index.html)) |
 | `extras/` | Change log text and additional reference material |
 | `keywords.txt`, `library.properties` | Arduino library metadata |
@@ -156,16 +158,31 @@ Examples are grouped by purpose like the S32 library:
 
 `COMPLIANT` mode recommends 16 microsteps/full step (`setMotorFullSteps(200)`,
 `setMicrostepping(16)`, then `setup(COMPLIANT, ...)`); other resolutions are
-accepted, but higher settings reduce the available shaft speed. The driver is
-reconfigured to SpreadCycle and no interpolation at setup. Stiffness and torque limit are
-percent of the run-current maximum torque. The examples use 40 % run / 15 %
-hold current: `compliantService()` keeps the hold current while the shaft is
-stationary and the spring demand fits well inside the hold-current capability,
-and switches to the run current while the target is moving or a significant
-torque is requested. `setCompliantCurrent(runPercent, holdPercent)` changes this
-at runtime. The TMC2209 UART runs at a fixed ~326 kbit/s with interrupts
-disabled per datagram; this is slower than the original bit-bang timing but
-reliable over the full TMC2209 baud range and temperature.
+accepted, but higher settings reduce the available shaft speed because the
+compliant step follower is limited to 25 kHz. The driver is reconfigured to
+SpreadCycle and no interpolation at setup, the AS5600 fast filter is enabled,
+and `setup()` verifies the driver configuration by read-back. Stiffness and
+torque limit are percent of the run-current maximum torque; the default 60 deg
+max load angle caps usable torque at 86.6 % of the active current scale.
+The examples use 40 % run / 15 % hold current: `compliantService()` (required
+in `loop()`) keeps the hold current while the shaft is stationary and the
+spring demand fits well inside the hold-current capability, and switches to the
+run current while the target is moving or a significant torque is requested.
+Hold-current load-angle compensation preserves the spring stiffness until the
+hold current saturates. `setCompliantCurrent(runPercent, holdPercent)` changes
+this at runtime. Velocity damping (`setCompliantDampingTime`, default 0.012 s),
+a ramped stiction-break assist and a 5 %/deg automatic stiffness cap keep the
+free decoupled motor stable and hold against cogging at the 500 Hz loop rate;
+both examples use these settings. Current-register writes are verified through
+DRV_STATUS.CS_ACTUAL and retried if needed. If the field falls more
+than 140 deg behind the rotor during a hard back-drive, the controller enters a
+bounded current-off recovery (up to 500 ms): `compliantService()` zeroes the
+coil current while keeping the driver enabled so the TMC2209 step phase stays
+aligned while the step follower catches up, then restores hold current once the
+shaft slows. The TMC2209 UART runs at a fixed ~326 kbit/s with interrupts
+disabled per datagram; `Tmc22xx::readRegister()` is available for diagnostics
+and configuration verification (IHOLD_IRUN is write-only; use
+DRV_STATUS.CS_ACTUAL to verify the applied current).
 
 The two compliant examples mirror the uStepper S32 layout:
 
@@ -177,12 +194,18 @@ The two compliant examples mirror the uStepper S32 layout:
   `p<deg>`, `l<pct>`, `y<deg>`, `m<steps>,<torqueNm>,<currentA>` (motor full steps require a fresh setup), `g<1..5>`,
   `k<kp>,<ki>`, `z`, `t0`, `s`, `h`. The 8b has no integral action, so `ki` is
   accepted for compatibility and ignored; `g` presets scale the spring
-  stiffness (1 soft .. 5 stiff). 8b-specific extras are `c<run>,<hold>`
-  current, `d<0|1>` driver off/on, `q<hz>` stream and `i` TMC diagnostics.
+  stiffness (1 soft .. 5 stiff). `t0` zeroes the coil current while keeping
+  the driver enabled; the next `p`/`l`/`y`/`g`/`k` command restores the saved
+  current and torque limit. 8b-specific extras are `c<run>,<hold>` current,
+  `d<0|1>` driver off/on, `q<hz>` stream and `i` TMC diagnostics.
 
 The manual's [Troubleshooting](https://ustepper.com/docs/ustepper8b/html/troubleshooting.html)
-page covers upload/port issues, motion and PID problems, magnet diagnostics,
-stall/homing, drop-in CLI behaviour, servo outputs and verified example notes.
+page covers upload/port issues, motion, PID and compliant-position problems,
+magnet diagnostics, stall/homing, drop-in CLI behaviour, servo outputs and
+verified example notes. Compliant position is documented in
+[Compliant position](https://ustepper.com/docs/ustepper8b/html/concepts/compliant-position.html),
+[Tune compliant position](https://ustepper.com/docs/ustepper8b/html/guides/compliant-position.html)
+and [Compliant controller in detail](https://ustepper.com/docs/ustepper8b/html/reference/compliant-control.html).
 
 ## Changelog
 

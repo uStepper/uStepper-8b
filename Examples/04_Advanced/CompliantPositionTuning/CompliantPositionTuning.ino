@@ -13,13 +13,13 @@
  *   p<deg>   position reference (default 0)
  *   l<pct>   strict maximum counter-torque (default 100 % of run-current scale)
  *   y<deg>   yield band in mechanical degrees (default 2.0; the effective
- *            band is max(configured, limit/20 %/deg) for loop stability)
+ *            band is max(configured, limit/5 %/deg) for loop stability)
  *   m<steps>,<torqueNm>,<currentA>  motor (default 200,0.42,1.7; motor full steps are setup-time only)
  *   g<1..5>  response preset (1 soft ... 5 stiff; default 3)
  *   k<kp>,<ki>  custom gains (Kd off; ki is accepted for S32 compatibility
  *            and ignored because the 8b controller has no integral action)
  *   z        zero position at the current shaft angle
- *   t0       release torque (freewheel; the next p/l/y/g/k/m command re-engages)
+ *   t0       release torque (zero current freewheel; next p/l/y/g/k re-engages)
  *   s        status
  *   h        help
  *
@@ -50,12 +50,15 @@ static float savedTorqueLimitPct = 100.0f;
 static float yieldBandDeg = 2.0f;
 static uint8_t responseLevel = 3;
 static bool useManualKp = false;
-static float manualKp = 20.0f;
+static float manualKp = 5.0f;
 static bool motorEnabled = true;
 static bool torqueReleased = false;
+static uint8_t runCurrentPct = 40;
+static uint8_t holdCurrentPct = 15;
 
 static const float responseScale[5] = {0.50f, 0.75f, 1.00f, 1.30f, 1.60f};
-static const float MAX_STIFFNESS_PCT_PER_DEG = 20.0f;
+static const float MAX_STIFFNESS_PCT_PER_DEG = 5.0f;
+static const float DAMPING_TIME_S = 0.012f;
 
 static float effectiveStiffness()
 {
@@ -103,6 +106,7 @@ static void ensureTorque()
 	}
 	if(torqueReleased)
 	{
+		stepper.setCompliantCurrent(runCurrentPct, holdCurrentPct);
 		torqueLimitPct = savedTorqueLimitPct;
 		stepper.setCompliantTorqueLimit(torqueLimitPct);
 		torqueReleased = false;
@@ -144,7 +148,8 @@ static void printStatus()
 	Serial.print(F(" %  load=")); Serial.print(stepper.getCompliantLoadAngle(), 1);
 	Serial.print(F(" deg  y=")); Serial.print(yieldBandDeg, 2);
 	Serial.print(F(" deg  yEff=")); Serial.print(effectiveYieldBand(), 2);
-	Serial.print(F(" deg  hi=")); Serial.print(stepper.compliantCurrentHigh ? 1 : 0);
+	Serial.print(F(" deg  vel=")); Serial.print(stepper.getCompliantVelocity(), 1);
+	Serial.print(F(" deg/s  hi=")); Serial.print(stepper.compliantCurrentHigh ? 1 : 0);
 	Serial.print(F(" g=")); Serial.println(responseLevel);
 }
 
@@ -181,7 +186,7 @@ static void help()
 {
 	Serial.println(F("Commands: p<deg> position | l<pct> max torque | y<deg> yield band | z zero | t0 free | s status | h help"));
 	Serial.println(F("          m<steps>,<torqueNm>,<currentA> motor | g<1..5> response (1 soft .. 5 stiff)"));
-	Serial.println(F("Advanced: k<kp>,<ki> custom gains (ki ignored on 8b). Default: 200 steps, 0.42 N.m, 1.7 A, response 3, limit 100 %, yield 2 deg."));
+	Serial.println(F("Advanced: k<kp>,<ki> custom gains (ki ignored on 8b). Default: 200 steps, 0.42 N.m, 1.7 A, response 3, limit 100 %, yield 2 deg (5 %/deg cap)."));
 	Serial.println(F("8b extra: c<run>,<hold> current (default 40,15) | d<0|1> driver off/on | q<hz> stream | i TMC info"));
 }
 
@@ -226,10 +231,9 @@ static void handle(char *s)
 				savedTorqueLimitPct = torqueLimitPct;
 			}
 			stepper.setCompliantTorqueLimit(0.0f);
-			stepper.disableMotor();
-			motorEnabled = false;
+			stepper.setCompliantCurrent(0, 0);
 			torqueReleased = true;
-			Serial.println(F("torque released (driver off)"));
+			Serial.println(F("torque released (zero current)"));
 			break;
 
 		case 'm':
@@ -299,7 +303,12 @@ static void handle(char *s)
 			char *comma = strchr(s, ',');
 			uint8_t run = (uint8_t)atof(s);
 			uint8_t hold = comma ? (uint8_t)atof(comma + 1) : run;
-			stepper.setCompliantCurrent(run, hold);
+			runCurrentPct = run;
+			holdCurrentPct = hold;
+			if(!torqueReleased)
+			{
+				stepper.setCompliantCurrent(run, hold);
+			}
 			break;
 		}
 
@@ -375,11 +384,14 @@ void setup()
 	yieldBandDeg = 2.0f;
 	responseLevel = 3;
 	useManualKp = false;
-	manualKp = 20.0f;
+	manualKp = 5.0f;
 	motorEnabled = true;
 	torqueReleased = false;
+	runCurrentPct = 40;
+	holdCurrentPct = 15;
 	stepper.setCompliantTorqueLimit(torqueLimitPct);
 	applyStiffness();
+	stepper.setCompliantDampingTime(DAMPING_TIME_S);
 	stepper.setCompliantMaxLoadAngle(60.0f);
 	stepper.setCompliantPosition(0.0f);
 	help();

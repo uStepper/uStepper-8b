@@ -38,16 +38,18 @@ uStepper8b stepper;
 #define RESPONSE_LEVEL     3       // 1 soft .. 5 stiff
 #define RUN_CURRENT_PCT    40
 #define HOLD_CURRENT_PCT   15
+#define DAMPING_TIME_S     0.012f  // velocity damping time constant
 
 static float compliantStiffness(float torqueLimitPct, float yieldDeg, uint8_t responseLevel)
 {
 	// Same idea as the S32: automatic stiffness = torque limit / yield band,
-	// limited to a stable maximum (20 %/deg on the 8b). The response presets
-	// scale the 8b spring stiffness because the 8b has no integral action.
+	// limited to a stable maximum (5 %/deg on the 8b at its 500 Hz update rate).
+	// The response presets scale the 8b spring stiffness because the 8b has no
+	// integral action.
 	static const float responseScale[5] = {0.50f, 0.75f, 1.00f, 1.30f, 1.60f};
 	if(responseLevel < 1) responseLevel = 1;
 	if(responseLevel > 5) responseLevel = 5;
-	float yMin = torqueLimitPct / 20.0f;
+	float yMin = torqueLimitPct / 5.0f;
 	float y = (yieldDeg > yMin) ? yieldDeg : yMin;
 	if(y < 0.02f) y = 0.02f;
 	return (torqueLimitPct / y) * responseScale[responseLevel - 1];
@@ -67,6 +69,7 @@ void setup()
 	}
 	stepper.setCompliantTorqueLimit(MAX_TORQUE_PCT);
 	stepper.setCompliantStiffness(compliantStiffness(MAX_TORQUE_PCT, YIELD_BAND_DEG, RESPONSE_LEVEL));
+	stepper.setCompliantDampingTime(DAMPING_TIME_S);
 	stepper.setCompliantMaxLoadAngle(60.0f);
 	stepper.zeroCompliantPosition();
 	stepper.setCompliantPosition(TARGET_DEG);
