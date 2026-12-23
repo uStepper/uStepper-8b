@@ -4,7 +4,7 @@ All notable changes to the uStepper 8b library.
 
 ## Version 1.1.0
 
-- Add load-angle `COMPLIANT` position mode with bounded torque, run/hold current switching and stiction-break assist.
+- Add load-angle `COMPLIANT` position mode with bounded torque, velocity damping, run/hold current switching with load-angle compensation, ramped stiction-break assist, verified TMC2209 current writes and current-off hard back-drive recovery.
 - Replace the TMC22xx bit-banged UART timing with a cycle-exact ATmega328PB implementation and add register read-back diagnostics.
 - Add `setMicrostepping()` / `getMicrostepping()` with 1..256 microsteps per full step (default 256), driver read-back verification and stationary runtime changes.
 - Make `setup()` return `bool` and validate mode, ramp, current and microstepping configuration before enabling the motor.
