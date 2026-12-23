@@ -1,3 +1,13 @@
+/**
+ * uStepper 8b - RC servo output
+ *
+ * Reads an angle from the serial port and drives an RC servo connected to A1.
+ *
+ * (C) uStepper ApS - www.ustepper.com
+ * Released under Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+ * International.
+ */
+
 #include <uStepper8b.h>
 
 uStepperServo servo;    //instantiate uStepperServo object

@@ -26,6 +26,7 @@ _stepGenerator:
 .equ _STEPDELAY,8
 .equ _DIRECTION,12
 .equ _DIRECTION_PID,21
+.equ _COMPLIANTSTEPCOUNT,22
 .equ _DECELTOSTOPTHRESHOLD,13
 .equ _CONTINOUS,17
 .equ _PIDERROR,18
@@ -76,6 +77,8 @@ std z+_CNTSINCELASTSTEP+2,r20
 ldd r16,z+_MODE
 cpi r16,2			;Check if we are in PID mode
 breq _finish_PID
+cpi r16,3			;COMPLIANT mode uses the same PID step path
+breq _finish_PID
 
 ldd r16,z+_DIRECTION
 sbrc r16,0
@@ -105,6 +108,8 @@ _CCW:
 
 ldd r16,z+_MODE
 cpi r16,2			;Check if we are in PID mode
+breq _finish_PID
+cpi r16,3			;COMPLIANT mode uses the same PID step path
 breq _finish_PID
 
 sbi 0x05,2 ;SET _DIRECTION PIN TO CCW !
@@ -153,9 +158,33 @@ sbrc r16,0
 rjmp _finish_PID_CCW
 cbi 0x05,2 ;SET _DIRECTION PIN TO CW !
 sbi 0x0B,7 ;PULL STEP PIN HIGH !!!
+ldd r16,z+_COMPLIANTSTEPCOUNT
+ldd r17,z+_COMPLIANTSTEPCOUNT+1
+ldd r18,z+_COMPLIANTSTEPCOUNT+2
+ldd r20,z+_COMPLIANTSTEPCOUNT+3
+subi r16,0xFF
+sbci r17,0xFF
+sbci r18,0xFF
+sbci r20,0xFF
+std z+_COMPLIANTSTEPCOUNT,r16
+std z+_COMPLIANTSTEPCOUNT+1,r17
+std z+_COMPLIANTSTEPCOUNT+2,r18
+std z+_COMPLIANTSTEPCOUNT+3,r20
 rjmp _finish
 
 _finish_PID_CCW:
-sbi 0x05,2 ;SET _DIRECTION PIN TO CW !
+sbi 0x05,2 ;SET _DIRECTION PIN TO CCW !
 sbi 0x0B,7 ;PULL STEP PIN HIGH !!!
+ldd r16,z+_COMPLIANTSTEPCOUNT
+ldd r17,z+_COMPLIANTSTEPCOUNT+1
+ldd r18,z+_COMPLIANTSTEPCOUNT+2
+ldd r20,z+_COMPLIANTSTEPCOUNT+3
+subi r16,1
+sbci r17,0
+sbci r18,0
+sbci r20,0
+std z+_COMPLIANTSTEPCOUNT,r16
+std z+_COMPLIANTSTEPCOUNT+1,r17
+std z+_COMPLIANTSTEPCOUNT+2,r18
+std z+_COMPLIANTSTEPCOUNT+3,r20
 rjmp _finish
