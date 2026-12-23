@@ -21,6 +21,16 @@
 #include <uStepper8b.h>
 #include <math.h>
 #include <float.h>
+static_assert(__builtin_offsetof(uStepper8b, stepsSinceReset) == 0, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, cntSinceLastStep) == 4, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, stepDelay) == 8, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, stepGeneratorDirection) == 12, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, decelToStopThreshold) == 13, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, continous) == 17, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, pidError) == 18, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, state) == 19, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, mode) == 20, "stepGenerator.S offset mismatch");
+static_assert(__builtin_offsetof(uStepper8b, stepGeneratorDirectionPid) == 21, "stepGenerator.S offset mismatch");
 static_assert(__builtin_offsetof(uStepper8b, compliantStepCount) == 22, "stepGenerator.S offset mismatch");
 uStepper8b *pointer;
 volatile int32_t *p __attribute__((used));
@@ -752,7 +762,10 @@ bool uStepper8b::setMaxAcceleration(float accel)
 
 	if(applied != this->acceleration)
 	{
+		uint8_t sreg = SREG;
+		cli();
 		this->acceleration = applied;
+		SREG = sreg;
 		if(this->state != STOP)
 		{
 			if(this->continous == 1)
@@ -795,7 +808,10 @@ bool uStepper8b::setMaxVelocity(float vel)
 
 	if(applied != this->velocity)
 	{
+		uint8_t sreg = SREG;
+		cli();
 		this->velocity = applied;
+		SREG = sreg;
 		if(this->state != STOP)
 		{
 			if(this->continous == 1)
@@ -830,10 +846,6 @@ bool uStepper8b::setMicrostepping(uint16_t microstepsPerFullStep)
 		return true;
 	}
 
-	if(microstepsPerFullStep == this->microSteps)
-	{
-		return true;
-	}
 	if(this->mode == DROPIN)
 	{
 		return false;
@@ -846,6 +858,12 @@ bool uStepper8b::setMicrostepping(uint16_t microstepsPerFullStep)
 	{
 		SREG = sreg;
 		return false;
+	}
+	if(microstepsPerFullStep == this->microSteps)
+	{
+		bool ok = this->driver.setMicrostepping(microstepsPerFullStep);
+		SREG = sreg;
+		return ok;
 	}
 
 	double scale = (double)microstepsPerFullStep / (double)this->microSteps;
@@ -882,6 +900,12 @@ bool uStepper8b::rescaleStepCoordinates(double scale)
 	float newCompliantLastRotorCw;
 	float newCompliantRotorSlowCw;
 	float newCompliantMotionRefCw;
+	float newPidIntegral;
+	float newCurrentPidError;
+	float newStallOldTargetPosition;
+	float newStallOldEncoderPosition;
+	float newStallEncoderPositionChange;
+	float newStallTargetPositionChange;
 
 	bool ok = scalePositionInt32(this->stepsSinceReset, scale, &newStepsSinceReset) &&
 			  scalePositionInt32(this->targetPosition, scale, &newTargetPosition) &&
@@ -893,7 +917,13 @@ bool uStepper8b::rescaleStepCoordinates(double scale)
 			  scalePositionFloat(this->compliantPrevRotorCw, scale, &newCompliantPrevRotorCw) &&
 			  scalePositionFloat(this->compliantLastRotorCw, scale, &newCompliantLastRotorCw) &&
 			  scalePositionFloat(this->compliantRotorSlowCw, scale, &newCompliantRotorSlowCw) &&
-			  scalePositionFloat(this->compliantMotionRefCw, scale, &newCompliantMotionRefCw);
+			  scalePositionFloat(this->compliantMotionRefCw, scale, &newCompliantMotionRefCw) &&
+			  scalePositionFloat(this->pidIntegral, scale, &newPidIntegral) &&
+			  scalePositionFloat(this->currentPidError, scale, &newCurrentPidError) &&
+			  scalePositionFloat(this->stallOldTargetPosition, scale, &newStallOldTargetPosition) &&
+			  scalePositionFloat(this->stallOldEncoderPosition, scale, &newStallOldEncoderPosition) &&
+			  scalePositionFloat(this->stallEncoderPositionChange, scale, &newStallEncoderPositionChange) &&
+			  scalePositionFloat(this->stallTargetPositionChange, scale, &newStallTargetPositionChange);
 	if(!ok)
 	{
 		return false;
@@ -911,7 +941,13 @@ bool uStepper8b::rescaleStepCoordinates(double scale)
 	this->compliantLastRotorCw = newCompliantLastRotorCw;
 	this->compliantRotorSlowCw = newCompliantRotorSlowCw;
 	this->compliantMotionRefCw = newCompliantMotionRefCw;
-
+	this->pidIntegral = newPidIntegral;
+	this->currentPidError = newCurrentPidError;
+	this->stallOldTargetPosition = newStallOldTargetPosition;
+	this->stallOldEncoderPosition = newStallOldEncoderPosition;
+	this->stallEncoderPositionChange = newStallEncoderPositionChange;
+	this->stallTargetPositionChange = newStallTargetPositionChange;
+	this->pidError = 0;
 	this->cntSinceLastStep = 0;
 	this->stepDelay = 20000;
 	this->currentPidSpeed = 0.0f;
@@ -1365,36 +1401,28 @@ void uStepper8b::softStop(bool holdMode)
 	TCCR3B |= (1 << CS30);
 }
 
-void uStepper8b::checkConnectorOrientation(uint8_t mode)
+bool uStepper8b::checkConnectorOrientation(uint8_t mode)
 {
-	uint8_t data[2];
-	uint16_t i;
+	uint8_t data[2] = {0, 0};
+	uint8_t i;
 	uint16_t angle;
 	int16_t angleDiff[3];
-	uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
-	uint32_t totalSteps = (uint32_t)fullSteps * (uint32_t)this->microSteps;
-	uint16_t testSteps = (uint16_t)(((totalSteps * 3UL) + 360UL) / 720UL); // about 1.5 degrees
-	if(testSteps < 4)
-	{
-		testSteps = 4;
-	}
-	else if(testSteps > 240)
-	{
-		testSteps = 240;
-	}
 
+	// This routine always runs with the driver temporarily set to 16
+	// microsteps, matching the original 50-step, 10 ms connector test.
 	I2C.read(ENCODERADDR, ANGLE, 2, data);
 	angle = (((uint16_t)data[0]) << 8 ) | (uint16_t)data[1];
 
 	PORTB &= ~(1 << 2);
 
-	for(i = 0; i < testSteps; i++)
+	for(i = 0; i < 50; i++)
 	{
 		PORTD |= (1 << 7);
 		delayMicroseconds(1);
 		PORTD &= ~(1 << 7);
-		_delay_ms(2);
+		_delay_ms(10);
 	}
+	_delay_ms(10);
 
 	angleDiff[0] = (int16_t)angle;
 
@@ -1405,13 +1433,14 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 
 	PORTB |= (1 << 2);
 
-	for(i = 0; i < testSteps; i++)
+	for(i = 0; i < 50; i++)
 	{
 		PORTD |= (1 << 7);
 		delayMicroseconds(1);
 		PORTD &= ~(1 << 7);
-		_delay_ms(2);
+		_delay_ms(10);
 	}
+	_delay_ms(10);
 
 	angleDiff[1] = (int16_t)angle;
 
@@ -1432,19 +1461,24 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 		}
 	}
 
+	bool directionOk = true;
 	if((angleDiff[0] > 2 && angleDiff[1] < -2))
 	{
 		if(mode == DROPIN)
 		{
-			this->driver.invertDirection();
+			directionOk = this->driver.invertDirection();
 		}
 	}
 	else
 	{
 		if(mode != DROPIN)
 		{
-			this->driver.invertDirection();
+			directionOk = this->driver.invertDirection();
 		}
+	}
+	if(!directionOk)
+	{
+		return false;
 	}
 
 	if(mode == COMPLIANT)
@@ -1457,13 +1491,14 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 		rawBefore = (((uint16_t)rawData[0]) << 8) | (uint16_t)rawData[1];
 
 		PORTB &= ~(1 << 2); // DIR low = CW
-		for(i = 0; i < testSteps; i++)
+		for(i = 0; i < 10; i++)
 		{
 			PORTD |= (1 << 7);
 			delayMicroseconds(1);
 			PORTD &= ~(1 << 7);
-			_delay_ms(2);
+			_delay_ms(10);
 		}
+		_delay_ms(10);
 
 		I2C.read(ENCODERADDR, ANGLE, 2, rawData);
 		rawAfter = (((uint16_t)rawData[0]) << 8) | (uint16_t)rawData[1];
@@ -1486,16 +1521,18 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 		}
 
 		PORTB |= (1 << 2);
-		for(i = 0; i < testSteps; i++)
+		for(i = 0; i < 10; i++)
 		{
 			PORTD |= (1 << 7);
 			delayMicroseconds(1);
 			PORTD &= ~(1 << 7);
-			_delay_ms(2);
+			_delay_ms(10);
 		}
+		_delay_ms(10);
 
 		TIMSK1 |= (1 << OCIE1A);
 	}
+	return true;
 }
 
 bool uStepper8b::setup(	uint8_t mode,
@@ -1509,6 +1546,11 @@ bool uStepper8b::setup(	uint8_t mode,
 				uint8_t holdCurrent)
 {
 	dropinCliSettings_t tempSettings;
+
+	if(this->configured)
+	{
+		this->abortSetup();
+	}
 
 	if(mode != NORMAL && mode != DROPIN && mode != PID && mode != COMPLIANT)
 	{
@@ -1525,6 +1567,7 @@ bool uStepper8b::setup(	uint8_t mode,
 	}
 
 	uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+	uint16_t selectedMicrosteps = this->microSteps;
 	if(stepsPerRevolution != 0.0f)
 	{
 		if(stepsPerRevolution < 0.0f)
@@ -1559,9 +1602,9 @@ bool uStepper8b::setup(	uint8_t mode,
 		{
 			return false;
 		}
-		this->microSteps = requestedMicrosteps;
+		selectedMicrosteps = requestedMicrosteps;
 	}
-	else if(!validMicrostepping(this->microSteps))
+	else if(!validMicrostepping(selectedMicrosteps))
 	{
 		return false;
 	}
@@ -1571,12 +1614,22 @@ bool uStepper8b::setup(	uint8_t mode,
 	this->mode = mode;
 	this->compliantStepCount = 0;
 	this->state = STOP;
+	this->pidIntegral = 0.0f;
+	this->pidIntegralReset = false;
+	this->pidDropinIntegral = 0.0f;
+	this->pidDropinIntegralReset = false;
+	this->stallOldTargetPosition = 0.0f;
+	this->stallOldEncoderPosition = 0.0f;
+	this->stallEncoderPositionChange = 0.0f;
+	this->stallTargetPositionChange = 0.0f;
+	this->stallInternal = 0.0f;
 
 	this->driver.setup();
-	if(!this->driver.setMicrostepping(this->microSteps))
+	// Use the fixed 16-microstep, 50-step test configuration for the
+	// connector-orientation check; apply the selected resolution afterwards.
+	if(!this->driver.setMicrostepping(16))
 	{
-		this->driver.disableDriver();
-		this->configured = false;
+		this->abortSetup();
 		return false;
 	}
 	this->driver.enableDriver();
@@ -1584,7 +1637,17 @@ bool uStepper8b::setup(	uint8_t mode,
 
 	this->updateConversionConstants();
 	this->encoder.setup();
-	this->encoder.setHome();
+	if(setHome)
+	{
+		this->encoder.setHome();
+	}
+	else
+	{
+		this->stepsSinceReset = 0;
+		this->targetPosition = 0;
+		this->pidTargetPosition = 0.0f;
+		this->pidError = 0;
+	}
 
 	if(this->mode)
 	{
@@ -1640,17 +1703,44 @@ bool uStepper8b::setup(	uint8_t mode,
 		}
 	}
 
-	this->checkConnectorOrientation(mode);
-	this->encoder.setHome();
-
-	if(this->mode == NORMAL || this->mode == PID)
+	if(this->mode != DROPIN)
 	{
 		this->driver.setCurrent(runCurrent, holdCurrent);
 	}
 
+	if(!this->checkConnectorOrientation(mode))
+	{
+		this->abortSetup();
+		return false;
+	}
+
+	if(!this->driver.setMicrostepping(selectedMicrosteps))
+	{
+		this->abortSetup();
+		return false;
+	}
+	this->microSteps = selectedMicrosteps;
+	this->updateConversionConstants();
+
+	if(setHome)
+	{
+		this->encoder.setHome();
+	}
+	else
+	{
+		this->stepsSinceReset = 0;
+		this->targetPosition = 0;
+		this->pidTargetPosition = 0.0f;
+		this->pidError = 0;
+	}
+
 	if(this->mode == COMPLIANT)
 	{
-		this->driver.configureTorqueMode(this->microSteps);
+		if(!this->driver.configureTorqueMode(this->microSteps))
+		{
+			this->abortSetup();
+			return false;
+		}
 		this->encoder.configureFastFilter();
 		this->compliantStepCount = 0;
 		this->compliantRotorOffset = 0.0f;
@@ -1703,6 +1793,18 @@ bool uStepper8b::setup(	uint8_t mode,
 	this->configured = true;
 	sei();
 	return true;
+}
+
+void uStepper8b::abortSetup(void)
+{
+	uint8_t sreg = SREG;
+	cli();
+	TIMSK1 &= ~(1 << OCIE1A);
+	TIMSK3 = 0;
+	TCCR3B &= ~(1 << CS30);
+	this->driver.disableDriver();
+	this->configured = false;
+	SREG = sreg;
 }
 
 void uStepper8b::enableMotor(void)
@@ -1828,13 +1930,11 @@ void uStepper8b::pid(float error)
 {
 	float u, uSat, temp;
 	float limit = abs(this->currentPidSpeed) + 6000.0;
-	static float integral;
-	static bool integralReset = 0;
-	
+
 	if(this->pidDisabled)
 	{
-		integral = 0.0;
-		integralReset = 0;
+		this->pidIntegral = 0.0f;
+		this->pidIntegralReset = false;
 		this->currentPidError = 0.0;
 		if(this->state == STOP)
 		{
@@ -1872,18 +1972,18 @@ void uStepper8b::pid(float error)
 		}
 	}
 
-	integral += error*this->iTerm;
+	this->pidIntegral += error*this->iTerm;
 
-	if(integral > 10000.0)
+	if(this->pidIntegral > 10000.0f)
 	{
-		integral = 10000.0;
+		this->pidIntegral = 10000.0f;
 	}
-	else if(integral < -10000.0)
+	else if(this->pidIntegral < -10000.0f)
 	{
-		integral = -10000.0;
+		this->pidIntegral = -10000.0f;
 	}
 
-	u += integral;
+	u += this->pidIntegral;
 
 	if(u > 100000 || u < -100000)
 	{
@@ -2330,41 +2430,21 @@ void uStepper8b::zeroCompliantPosition(void)
 	sei();
 }
 
-void uStepper8b::setMotorFullSteps(uint16_t fullSteps)
+bool uStepper8b::setMotorFullSteps(uint16_t fullSteps)
 {
-	if(fullSteps == 0 || fullSteps == this->motorFullSteps)
+	if(fullSteps == 0)
 	{
-		return;
+		return false;
 	}
-	if(!this->configured)
+	if(this->configured)
 	{
-		this->motorFullSteps = fullSteps;
-		return;
+		// Changing the mechanical full-step model after setup would require
+		// reinterpreting the hardware phase/pulse history. Require a fresh
+		// setup() instead of corrupting position or COMPLIANT load-angle state.
+		return false;
 	}
-	if(this->mode == DROPIN)
-	{
-		return;
-	}
-
-	uint8_t sreg = SREG;
-	cli();
-	if(this->state != STOP || fabs((double)this->currentPidSpeed) > 0.01 ||
-	   (TCCR3B & (1 << CS30)) != 0 || this->pidError != 0)
-	{
-		SREG = sreg;
-		return;
-	}
-
-	uint16_t oldFullSteps = this->motorFullSteps;
-	double scale = (double)fullSteps / (double)oldFullSteps;
 	this->motorFullSteps = fullSteps;
-	if(!this->rescaleStepCoordinates(scale))
-	{
-		this->motorFullSteps = oldFullSteps;
-		SREG = sreg;
-		return;
-	}
-	SREG = sreg;
+	return true;
 }
 
 float uStepper8b::getCompliantLoadAngle(void)
@@ -2407,8 +2487,6 @@ void uStepper8b::pidDropin(float error)
 {
 	float u;
 	float limit = abs(this->currentPidSpeed) + 6000.0;
-	static float integral;
-	static bool integralReset = 0;
 
 	PORTD &= ~(1 << 4);
 
@@ -2431,31 +2509,31 @@ void uStepper8b::pidDropin(float error)
 		}
 	}
 
-	integral += error*this->iTerm;
+	this->pidDropinIntegral += error*this->iTerm;
 
-	if(integral > 10000.0)
+	if(this->pidDropinIntegral > 10000.0f)
 	{
-		integral = 10000.0;
+		this->pidDropinIntegral = 10000.0f;
 	}
-	else if(integral < -10000.0)
+	else if(this->pidDropinIntegral < -10000.0f)
 	{
-		integral = -10000.0;
+		this->pidDropinIntegral = -10000.0f;
 	}
 
 	if(error > -10 && error < 10)
 	{
-		if(!integralReset)
+		if(!this->pidDropinIntegralReset)
 		{
-			integralReset = 1;
-			integral = 0;
+			this->pidDropinIntegralReset = true;
+			this->pidDropinIntegral = 0.0f;
 		}
 	}
 	else
 	{
-		integralReset = 0;
+		this->pidDropinIntegralReset = false;
 	}
 
-	u += integral;
+	u += this->pidDropinIntegral;
 	u *= this->stepsPerSecondToRPM;
 
 	this->driver.setVelocity(u);
@@ -2463,56 +2541,49 @@ void uStepper8b::pidDropin(float error)
 
 bool uStepper8b::detectStall(void)
 {
-	static float oldTargetPosition;
-	static float oldEncoderPosition;
-	static float encoderPositionChange;
-	static float targetPositionChange;
 	float encoderPosition = ((float)this->encoder.angleMoved*this->stepConversion);
-	static float internalStall = 0.0;
 
-	encoderPositionChange *= 0.99;
-	encoderPositionChange += 0.01*(oldEncoderPosition - encoderPosition);
-	oldEncoderPosition = encoderPosition;
+	this->stallEncoderPositionChange *= 0.99f;
+	this->stallEncoderPositionChange += 0.01f*(this->stallOldEncoderPosition - encoderPosition);
+	this->stallOldEncoderPosition = encoderPosition;
 
-	targetPositionChange *= 0.99;
-	targetPositionChange += 0.01*(oldTargetPosition - this->pidTargetPosition);
-	oldTargetPosition = this->pidTargetPosition;
+	this->stallTargetPositionChange *= 0.99f;
+	this->stallTargetPositionChange += 0.01f*(this->stallOldTargetPosition - this->pidTargetPosition);
+	this->stallOldTargetPosition = this->pidTargetPosition;
 
-	if(abs(encoderPositionChange) < abs(targetPositionChange)*0.5)
+	if(abs(this->stallEncoderPositionChange) < abs(this->stallTargetPositionChange)*0.5f)
 	{
-		internalStall *= this->stallSensitivity;
-		internalStall += 1.0-this->stallSensitivity;
+		this->stallInternal *= this->stallSensitivity;
+		this->stallInternal += 1.0f-this->stallSensitivity;
 	}
 	else
 	{
-		internalStall *= this->stallSensitivity;
+		this->stallInternal *= this->stallSensitivity;
 	}
-	
-	if(internalStall >= 0.95)		//3 timeconstants
+
+	if(this->stallInternal >= 0.95f)		//3 timeconstants
 	{
-		this->stall = 1;
+		this->stall = true;
 	}
 	else
 	{
-		this->stall = 0;
+		this->stall = false;
 	}
 	return this->stall;
 }
 
 bool uStepper8b::isStalled(float stallSensitivity)
 {
-  	if(this->stallSensitivity > 1.0)
-  	{
-  		this->stallSensitivity = 1.0;
-  	}
-  	else if(this->stallSensitivity < 0.0)
-  	{
-  		this->stallSensitivity = 0.0;
-  	}
-  	else{
-  		this->stallSensitivity = stallSensitivity;
-  	}
-  	
+	if(stallSensitivity > 1.0f)
+	{
+		stallSensitivity = 1.0f;
+	}
+	else if(stallSensitivity < 0.0f)
+	{
+		stallSensitivity = 0.0f;
+	}
+	this->stallSensitivity = stallSensitivity;
+
 	return this->stall;
 }
 

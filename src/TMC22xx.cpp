@@ -148,6 +148,7 @@ Tmc22xx::Tmc22xx(void)
 {
 	this->gconf = R00 | TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK;
 	this->chopconf = R6C;
+	this->tpwmthrs = 5000;
 	this->microsteps = 0;
 }
 
@@ -161,10 +162,11 @@ void Tmc22xx::setup(void)
 	this->uartInit();
 	this->gconf = R00 | TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK;
 	this->chopconf = R6C;
+	this->tpwmthrs = 5000;
 	this->microsteps = 0;
 	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
 	this->writeRegister(TMC22xx_CHOPCONF, (int32_t)this->chopconf);
-	this->writeRegister(TMC22xx_TPWMTHRS, 5000);
+	this->writeRegister(TMC22xx_TPWMTHRS, (int32_t)this->tpwmthrs);
 	this->setCurrent(60,30);
 	this->setVelocity(0);
 }
@@ -175,10 +177,6 @@ bool Tmc22xx::setMicrostepping(uint16_t microstepsPerFullStep)
 	if(mres < 0)
 	{
 		return false;
-	}
-	if(microstepsPerFullStep == this->microsteps)
-	{
-		return true;
 	}
 
 	uint32_t oldGconf = this->gconf;
@@ -192,11 +190,14 @@ bool Tmc22xx::setMicrostepping(uint16_t microstepsPerFullStep)
 
 	int32_t readGconf = 0;
 	int32_t readChopconf = 0;
+	const uint32_t gconfMask = TMC22xx_MSTEP_REG_SELECT_MASK |
+							   TMC22xx_SHAFT_MASK |
+							   TMC22xx_EN_SPREADCYCLE_MASK;
+	const uint32_t chopMask = TMC22xx_MRES_MASK | TMC22xx_INTPOL_MASK;
 	bool ok = this->readRegister(TMC22xx_GCONF, &readGconf) &&
 			  this->readRegister(TMC22xx_CHOPCONF, &readChopconf) &&
-			  (((uint32_t)readGconf & TMC22xx_MSTEP_REG_SELECT_MASK) != 0) &&
-			  (((uint32_t)readChopconf & TMC22xx_MRES_MASK) ==
-			   ((uint32_t)mres << TMC22xx_MRES_SHIFT));
+			  (((uint32_t)readGconf & gconfMask) == (this->gconf & gconfMask)) &&
+			  (((uint32_t)readChopconf & chopMask) == (this->chopconf & chopMask));
 	if(!ok)
 	{
 		this->gconf = oldGconf;
@@ -210,13 +211,18 @@ bool Tmc22xx::setMicrostepping(uint16_t microstepsPerFullStep)
 	return true;
 }
 
-void Tmc22xx::configureTorqueMode(uint16_t microstepsPerFullStep)
+bool Tmc22xx::configureTorqueMode(uint16_t microstepsPerFullStep)
 {
 	int8_t mres = mresFromMicrosteps(microstepsPerFullStep);
 	if(mres < 0)
 	{
-		return;
+		return false;
 	}
+
+	uint32_t oldGconf = this->gconf;
+	uint32_t oldChopconf = this->chopconf;
+	uint32_t oldTpwmthrs = this->tpwmthrs;
+	uint16_t oldMicrosteps = this->microsteps;
 
 	// SpreadCycle at all speeds and no 256-microstep interpolation, so the
 	// current vector is always at the commanded step position. Preserve the
@@ -224,14 +230,42 @@ void Tmc22xx::configureTorqueMode(uint16_t microstepsPerFullStep)
 	this->gconf |= TMC22xx_EN_SPREADCYCLE_MASK | TMC22xx_MSTEP_REG_SELECT_MASK;
 	this->chopconf &= ~(TMC22xx_INTPOL_MASK | TMC22xx_MRES_MASK);
 	this->chopconf |= ((uint32_t)mres << TMC22xx_MRES_SHIFT);
+	this->tpwmthrs = 0;
 	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
 	this->writeRegister(TMC22xx_CHOPCONF, (int32_t)this->chopconf);
-	this->writeRegister(TMC22xx_TPWMTHRS, 0);
+	this->writeRegister(TMC22xx_TPWMTHRS, (int32_t)this->tpwmthrs);
+
+	int32_t readGconf = 0;
+	int32_t readChopconf = 0;
+	int32_t readTpwmthrs = 0;
+	bool ok = this->readRegister(TMC22xx_GCONF, &readGconf) &&
+			  this->readRegister(TMC22xx_CHOPCONF, &readChopconf) &&
+			  this->readRegister(TMC22xx_TPWMTHRS, &readTpwmthrs) &&
+			  ((((uint32_t)readGconf & TMC22xx_EN_SPREADCYCLE_MASK) != 0)) &&
+			  ((((uint32_t)readGconf & TMC22xx_MSTEP_REG_SELECT_MASK) != 0)) &&
+			  ((((uint32_t)readChopconf & TMC22xx_INTPOL_MASK) == 0)) &&
+			  (((uint32_t)readChopconf & TMC22xx_MRES_MASK) ==
+			   ((uint32_t)mres << TMC22xx_MRES_SHIFT)) &&
+			  ((uint32_t)readTpwmthrs == 0);
+	if(!ok)
+	{
+		this->gconf = oldGconf;
+		this->chopconf = oldChopconf;
+		this->tpwmthrs = oldTpwmthrs;
+		this->microsteps = oldMicrosteps;
+		this->writeRegister(TMC22xx_GCONF, (int32_t)oldGconf);
+		this->writeRegister(TMC22xx_CHOPCONF, (int32_t)oldChopconf);
+		this->writeRegister(TMC22xx_TPWMTHRS, (int32_t)oldTpwmthrs);
+		return false;
+	}
+
 	this->microsteps = microstepsPerFullStep;
+	return true;
 }
 
-void Tmc22xx::invertDirection(bool normal)
+bool Tmc22xx::invertDirection(bool normal)
 {
+	uint32_t oldGconf = this->gconf;
 	if(normal == NORMALDIRECTION)
 	{
 		this->gconf &= ~TMC22xx_SHAFT_MASK;
@@ -241,6 +275,16 @@ void Tmc22xx::invertDirection(bool normal)
 		this->gconf |= TMC22xx_SHAFT_MASK;
 	}
 	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
+
+	int32_t readGconf = 0;
+	if(!this->readRegister(TMC22xx_GCONF, &readGconf) ||
+	   (((uint32_t)readGconf & TMC22xx_SHAFT_MASK) != (this->gconf & TMC22xx_SHAFT_MASK)))
+	{
+		this->gconf = oldGconf;
+		this->writeRegister(TMC22xx_GCONF, (int32_t)oldGconf);
+		return false;
+	}
+	return true;
 }
 
 void Tmc22xx::enableDriver(void)

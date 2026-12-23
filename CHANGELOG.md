@@ -11,6 +11,7 @@ All notable changes to the uStepper 8b library.
 - Make `setMaxAcceleration()` / `setMaxVelocity()` overflow-safe, add applied-value getters and validate/clamp their inputs.
 - Apply `setup()` run/hold current arguments in NORMAL and PID modes and fix direction-inversion configuration clobbering.
 - Reorganize examples into `01_Basics`, `02_Control`, `03_Applications` and `04_Advanced`, add a `Microstepping` example and fix existing example defects.
+- Make `setMotorFullSteps()` setup-time only, verify COMPLIANT/torque-mode register read-back, preserve PID/stall state across runtime microstepping changes and restore the original DropIn gain defaults.
 
 ## Version 1.0.0
 

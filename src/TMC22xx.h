@@ -283,8 +283,9 @@ public:
 	void setup(void);
 
 	/** Configure the given microsteps per full step, SpreadCycle and no
-	 *  interpolation for the load-angle compliant controller. */
-	void configureTorqueMode(uint16_t microstepsPerFullStep = 16);
+	 *  interpolation for the load-angle compliant controller. The register
+	 *  values are read back and verified. */
+	bool configureTorqueMode(uint16_t microstepsPerFullStep = 16);
 
 	/** Select the microstep resolution through GCONF/CHOPCONF. Only powers of
 	 *  two from 1 to 256 are accepted. The configuration is read back and
@@ -366,9 +367,10 @@ public:
 	*             This function lets the user invert the motor direction - i.e. changing CW to CCW and vise versa.
 	*
 	* @param      normal     -	Can be set to either INVERSEDIRECTION or NORMALDIRECTION.
+	* @return     true when the read-back matches the requested direction
 	*
 	*/	
-	void invertDirection(bool normal = INVERSEDIRECTION);
+	bool invertDirection(bool normal = INVERSEDIRECTION);
 	float getRunCurrent(void);
 	float getHoldCurrent(void);
 protected:
@@ -384,6 +386,7 @@ protected:
 	 *  microstepping and COMPLIANT mode do not overwrite each other's bits. */
 	uint32_t gconf;
 	uint32_t chopconf;
+	uint32_t tpwmthrs;
 	uint16_t microsteps;
 
 	void writeRegister(uint8_t address, int32_t value);

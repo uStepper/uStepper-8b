@@ -66,7 +66,7 @@ void setup() {
     Serial.println(F("Setup failed"));
     while (1);
   }
-  stepper.setMaxAcceleration(2000); // microsteps/s^2²
+  stepper.setMaxAcceleration(2000); // microsteps/s^2
   stepper.setMaxVelocity(1500);     // microsteps/s
   stepper.moveAngle(360.0f, HARD);  // one revolution, hold at the end
 }
@@ -80,8 +80,9 @@ Notes:
 - Most examples use **9600 baud**; the `COMPLIANT` examples use **115200 baud**
   on the Serial Monitor. In `DROPIN` mode `setup()` sets `Serial` to 9600
   itself and waits 10 seconds before printing its CLI help.
-- `setup()` returns `false` when the mode, ramp values, current settings,
-  microstepping resolution or driver configuration are invalid.
+- `setup()` returns `false` when the mode, current settings, microstepping
+  resolution or driver configuration are invalid. Ramp limits are validated by
+  `setMaxAcceleration()` and `setMaxVelocity()`.
 - The microstepping default is **256**. Lower resolutions give higher maximum
   shaft speed because the 8b step generator runs at 100 kHz. Select the
   resolution with `setMicrostepping()` before `setup()`, or while stationary
@@ -132,6 +133,10 @@ Examples are grouped by purpose like the S32 library:
   `setup(NORMAL, 3200.0f)` select 16 microsteps when consistent; an explicit
   value that conflicts with a previous `setMicrostepping()` makes `setup()`
   return `false`. Ramp limits and speeds are in current microsteps per second.
+- **Motor full steps are setup-time configuration:** call
+  `setMotorFullSteps()` before `setup()`. Changing it after setup would require
+  reinterpreting the hardware phase and pulse history, so it returns `false`
+  and requires a fresh setup.
 - **DROPIN settings are persistent:** a valid EEPROM record overrides the
   gains/currents/invert passed to `setup()`. Tune through the CLI or clear the
   EEPROM record; there is no public erase API. `setup(DROPIN, ...)` waits 10 s
@@ -139,7 +144,7 @@ Examples are grouped by purpose like the S32 library:
 - **Timers and setup side effects:** Timer1 (500 Hz), Timer3 (100 kHz) and
   Timer0 (servo pulses while refreshing) are used by the library. `setup()`
   moves the motor briefly for the connector orientation check and sets the
-  encoder home. Keep the shaft free at reset.
+  encoder home unless `setHome=false` is passed. Keep the shaft free at reset.
 - **TMC22xx read-back:** `Tmc22xx::readRegister()` is available for diagnostics
   (IFCNT, DRV_STATUS, configuration registers), and microstepping changes are
   verified by reading GCONF/CHOPCONF back. Current getters still return the
@@ -169,7 +174,7 @@ The two compliant examples mirror the uStepper S32 layout:
   commands. It prints position, torque, load angle and target every 500 ms.
 - `Examples/04_Advanced/CompliantPositionTuning`: interactive serial tuning with the same
   command names as the S32 `CompliantPositionTuning` example:
-  `p<deg>`, `l<pct>`, `y<deg>`, `m<steps>,<torqueNm>,<currentA>`, `g<1..5>`,
+  `p<deg>`, `l<pct>`, `y<deg>`, `m<steps>,<torqueNm>,<currentA>` (motor full steps require a fresh setup), `g<1..5>`,
   `k<kp>,<ki>`, `z`, `t0`, `s`, `h`. The 8b has no integral action, so `ki` is
   accepted for compatibility and ignored; `g` presets scale the spring
   stiffness (1 soft .. 5 stiff). 8b-specific extras are `c<run>,<hold>`

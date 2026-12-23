@@ -605,7 +605,7 @@ public:
 	 * @brief      This method handles the connector orientation check in order to
 	 *			   automatically compensate the PID for reversed direction
 	 */	
-	void checkConnectorOrientation(uint8_t mode);
+	bool checkConnectorOrientation(uint8_t mode);
 
 	/**
 	 * @brief      This method returns the current PID error
@@ -671,6 +671,16 @@ public:
 	uint16_t microSteps = 256;                     // user-selectable microsteps per full step
 	bool microsteppingSpecified = false;           // setMicrostepping() called before setup()
 	bool configured = false;                       // setup() completed successfully
+
+	float pidIntegral = 0.0f;
+	bool pidIntegralReset = false;
+	float pidDropinIntegral = 0.0f;
+	bool pidDropinIntegralReset = false;
+	float stallOldTargetPosition = 0.0f;
+	float stallOldEncoderPosition = 0.0f;
+	float stallEncoderPositionChange = 0.0f;
+	float stallTargetPositionChange = 0.0f;
+	float stallInternal = 0.0f;
 
 	/**
 	 * @brief      Constructor of uStepper 8b class
@@ -953,9 +963,10 @@ public:
 	void zeroCompliantPosition(void);
 
 	/** Set the motor full steps per revolution (200 default, 400 for 0.9 deg).
-	 *  Call before setup(); after setup a stationary call rescales step-based
-	 *  position state while keeping the shaft reference unchanged. */
-	void setMotorFullSteps(uint16_t fullSteps);
+	 *  Must be called before setup(); returns false after setup.
+	 *  @return true when applied
+	 */
+	bool setMotorFullSteps(uint16_t fullSteps);
 
 	/** Last measured electrical load angle in degrees. */
 	float getCompliantLoadAngle(void);
@@ -1130,6 +1141,9 @@ private:
 	/** Rescale step-based position state for a change in steps per revolution.
 	 *  Must be called with interrupts disabled while the motor is stationary. */
 	bool rescaleStepCoordinates(double scale);
+
+	/** Disable timers and driver outputs after a failed setup(). */
+	void abortSetup(void);
 
 	/**
 	 * @brief      	This method is used internally for stall detection.

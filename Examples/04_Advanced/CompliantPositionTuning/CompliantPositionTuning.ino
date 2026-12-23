@@ -14,7 +14,7 @@
  *   l<pct>   strict maximum counter-torque (default 100 % of run-current scale)
  *   y<deg>   yield band in mechanical degrees (default 2.0; the effective
  *            band is max(configured, limit/20 %/deg) for loop stability)
- *   m<steps>,<torqueNm>,<currentA>  motor (default 200,0.42,1.7)
+ *   m<steps>,<torqueNm>,<currentA>  motor (default 200,0.42,1.7; motor full steps are setup-time only)
  *   g<1..5>  response preset (1 soft ... 5 stiff; default 3)
  *   k<kp>,<ki>  custom gains (Kd off; ki is accepted for S32 compatibility
  *            and ignored because the 8b controller has no integral action)
@@ -241,14 +241,20 @@ static void handle(char *s)
 				uint16_t steps = (uint16_t)atoi(s);
 				float ratedTorque = atof(p1 + 1);
 				float ratedCurrent = atof(p2 + 1);
+				bool motorStepsSet = false;
 				if(steps >= 4)
 				{
-					stepper.setMotorFullSteps(steps);
+					motorStepsSet = stepper.setMotorFullSteps(steps);
 				}
 				Serial.print(F("motor set: ")); Serial.print(steps);
 				Serial.print(F(" steps, ")); Serial.print(ratedTorque);
 				Serial.print(F(" N.m, ")); Serial.print(ratedCurrent);
-				Serial.println(F(" A"));
+				Serial.print(F(" A"));
+				if(!motorStepsSet)
+				{
+					Serial.print(F(" (full steps are setup-time only; restart required)"));
+				}
+				Serial.println();
 			}
 			break;
 		}

@@ -29,7 +29,8 @@ void setup(void)
 {
   stepper.setMotorFullSteps(FULL_STEPS_PER_REV);
   stepper.setMicrostepping(MICROSTEPS_PER_FULL_STEP);
-  if(!stepper.setup(DROPIN))
+  // Keep the original DropIn tuning defaults: P=50, I=1, D=0.
+  if(!stepper.setup(DROPIN, 0.0f, 50.0f, 1.0f, 0.0f, true, 0, 50, 30))
   {
     while(1);
   }
