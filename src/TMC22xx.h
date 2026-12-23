@@ -286,6 +286,15 @@ public:
 	 *  interpolation for the load-angle compliant controller. */
 	void configureTorqueMode(uint16_t microstepsPerFullStep = 16);
 
+	/** Select the microstep resolution through GCONF/CHOPCONF. Only powers of
+	 *  two from 1 to 256 are accepted. The configuration is read back and
+	 *  verified; on failure the previous settings are restored. */
+	bool setMicrostepping(uint16_t microstepsPerFullStep);
+
+	/** Return the currently configured microsteps per full step, or 0 when the
+	 *  driver microstepping has not been configured through this class. */
+	uint16_t getMicrostepping(void) const { return this->microsteps; }
+
 	/** Read a TMC22xx register over the single-wire UART. Returns true when a
 	 *  valid reply (CRC and address match) was received. */
 	bool readRegister(uint8_t address, int32_t *value);
@@ -370,6 +379,12 @@ protected:
 	/** This variable holds the commanded hold current
 	*/	
 	uint8_t holdCurrent;
+
+	/** Shadow copies of the configuration registers so direction inversion,
+	 *  microstepping and COMPLIANT mode do not overwrite each other's bits. */
+	uint32_t gconf;
+	uint32_t chopconf;
+	uint16_t microsteps;
 
 	void writeRegister(uint8_t address, int32_t value);
 	uint8_t calcCRC(uint8_t datagram[], uint8_t len);

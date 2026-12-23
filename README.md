@@ -49,7 +49,7 @@ covers the installation and first sketch in detail.
    driver** so the board's USB-serial port appears under **Tools → Port**:
    <https://www.silabs.com/software-and-tools/usb-to-uart-bridge-vcp-drivers?tab=downloads>.
 5. Open an example from **File → Examples → uStepper 8b**, starting with
-   `Bounce`, select the port and upload. Keep the shaft free at reset: `setup()`
+   `01_Basics -> BasicMove`, select the port and upload. Keep the shaft free at reset: `setup()`
    briefly moves the motor to check the connector orientation.
 
 A minimal sketch:
@@ -61,10 +61,14 @@ uStepper8b stepper;
 
 void setup() {
   Serial.begin(9600);
-  stepper.setup();                  // NORMAL mode, 3200 steps/rev, encoder home
-  stepper.setMaxAcceleration(2000); // steps/s²
-  stepper.setMaxVelocity(1500);     // steps/s (~28 RPM at 3200 steps/rev)
-  stepper.moveSteps(3200, CW, HARD); // one revolution, hold at the end
+  stepper.setMicrostepping(16);     // optional; default is 256, 16 allows higher speed
+  if (!stepper.setup(NORMAL)) {     // NORMAL mode, encoder home
+    Serial.println(F("Setup failed"));
+    while (1);
+  }
+  stepper.setMaxAcceleration(2000); // microsteps/s^2²
+  stepper.setMaxVelocity(1500);     // microsteps/s
+  stepper.moveAngle(360.0f, HARD);  // one revolution, hold at the end
 }
 
 void loop() {}
@@ -73,9 +77,15 @@ void loop() {}
 Notes:
 
 - The library supports only the **ATmega328PB**; select the uStepper 8b board.
-- The examples use **9600 baud** on the Serial Monitor. In `DROPIN` mode
-  `setup()` sets `Serial` to 9600 itself and waits 10 seconds before printing
-  its CLI help.
+- Most examples use **9600 baud**; the `COMPLIANT` examples use **115200 baud**
+  on the Serial Monitor. In `DROPIN` mode `setup()` sets `Serial` to 9600
+  itself and waits 10 seconds before printing its CLI help.
+- `setup()` returns `false` when the mode, ramp values, current settings,
+  microstepping resolution or driver configuration are invalid.
+- The microstepping default is **256**. Lower resolutions give higher maximum
+  shaft speed because the 8b step generator runs at 100 kHz. Select the
+  resolution with `setMicrostepping()` before `setup()`, or while stationary
+  after `setup()`.
 - `uStepperSLite` is kept as an alias for `uStepper8b`; new sketches should
   include `<uStepper8b.h>`.
 
@@ -87,8 +97,8 @@ sketch starts. To change it, reset with a different `setup()` call.
 | Mode | Use it for | Notes |
 |---|---|---|
 | [`NORMAL`](https://ustepper.com/docs/ustepper8b/html/concepts/control-modes.html) | Simple moves, speed control, sensorless homing with stall detection | Default open-loop second-order motion profile. The encoder is sampled for position readout and stall detection, but does not correct the motion |
-| [`PID`](https://ustepper.com/docs/ustepper8b/html/guides/pid-tuning.html) | Closed-loop position control and holding under load | Encoder feedback corrects the profile target at 500 Hz. Uses the P and I gains; the D term is stored but not applied in version 1.0.0 |
-| [`COMPLIANT`](Examples/CompliantPosition/CompliantPosition.ino) | Compliant spring position hold, e.g. a shaft that yields under external force and returns when released | Load-angle spring using step/dir and the AS5600; bounded torque, automatic run/hold current switching and a small stiction-break assist. Not the S32 direct-current/vector controller |
+| [`PID`](https://ustepper.com/docs/ustepper8b/html/guides/pid-tuning.html) | Closed-loop position control and holding under load | Encoder feedback corrects the profile target at 500 Hz. Uses the P and I gains; the D term is stored but not applied in the current release |
+| [`COMPLIANT`](Examples/02_Control/CompliantPosition/CompliantPosition.ino) | Compliant spring position hold, e.g. a shaft that yields under external force and returns when released | Load-angle spring using step/dir and the AS5600; bounded torque, automatic run/hold current switching and a small stiction-break assist. Not the S32 direct-current/vector controller |
 | [`DROPIN`](https://ustepper.com/docs/ustepper8b/html/guides/drop-in.html) | Replacing a step-stick on an existing 3D-printer or CNC controller | External STEP/DIR/ENABLE signals drive the closed-loop correction. Motion API calls are ignored; gains/currents/invert are stored in EEPROM and edited through the serial CLI |
 
 ## Repository layout
@@ -96,27 +106,32 @@ sketch starts. To change it, reset with a different `setup()` call.
 | Path | Contents |
 |---|---|
 | `src/` | Library sources: `uStepper8b` (motion, PID, stall, drop-in CLI), `uStepperEncoder` (AS5600), `Tmc22xx` driver, `uStepperServo`, `i2cMaster`, the assembly step generator `stepGenerator.S` and the `uStepperSLite.h` compatibility header |
-| `Examples/` | Eight example sketches (see below and the [example gallery](https://ustepper.com/docs/ustepper8b/html/reference/examples/index.html)) |
+| `Examples/` | Nine example sketches grouped into `01_Basics`, `02_Control`, `03_Applications` and `04_Advanced` (see below and the [example gallery](https://ustepper.com/docs/ustepper8b/html/reference/examples/index.html)) |
 | `extras/` | Change log text and additional reference material |
 | `keywords.txt`, `library.properties` | Arduino library metadata |
 
-Examples are grouped by purpose in the manual:
+Examples are grouped by purpose like the S32 library:
 
-- **Basics** — `Bounce`: move one revolution back and forth and print the angle.
-- **Motion** — `Continous`: continuous rotation plus the four stop/hold modes over serial.
-- **Control** - `PIDPositionControl`: closed-loop PID revolution; `CompliantPosition`: minimal compliant spring hold (no serial commands needed, same layout as the S32 example); `CompliantPositionTuning`: interactive compliant tuning with the same serial command names as the S32 (`p`, `l`, `y`, `m`, `g`, `k`, `z`, `t0`, `s`, `h`); `LimitDetection`: stall-detection homing at both rail ends.
-- **Applications** — `DropIn`: drop-in mode with its serial tuning CLI; `uStepperServo`: RC servo output from serial input.
+- **01_Basics** - `BasicMove`: move one revolution back and forth and print the angle; `ContinuousRotation`: continuous rotation plus the four stop/hold modes over serial; `Microstepping`: select a microstep resolution and inspect the applied ramp limits.
+- **02_Control** - `PIDPositionControl`: closed-loop PID revolution; `CompliantPosition`: minimal compliant spring hold (no serial commands needed, same layout as the S32 example).
+- **03_Applications** - `DropIn`: drop-in mode with its serial tuning CLI; `uStepperServo`: RC servo output from serial input.
+- **04_Advanced** - `LimitDetection`: stall-detection homing at both rail ends; `CompliantPositionTuning`: interactive compliant tuning with the same serial command names as the S32 (`p`, `l`, `y`, `m`, `g`, `k`, `z`, `t0`, `s`, `h`).
 
 ## Known limitations
 
 - **PID uses P and I only:** the D gain is accepted and stored but not applied by
   the current PID calculation. See [Tune PID position control](https://ustepper.com/docs/ustepper8b/html/guides/pid-tuning.html).
-- **`encoder.getSpeed()` returns 0** in version 1.0.0; the speed filter in the
-  Timer1 interrupt is disabled. Measure `getAngleMoved()` over time instead.
-- **Current arguments to `setup()` are drop-in defaults only:** `runCurrent` and
-  `holdCurrent` passed to `setup()` are stored in the EEPROM drop-in settings.
-  In `NORMAL` and `PID` modes call `setCurrent()` after `setup()` to change the
-  driver current.
+- **`encoder.getSpeed()` returns 0** in the current release; the speed filter in
+  the Timer1 interrupt is disabled. Measure `getAngleMoved()` over time instead.
+- **Current arguments:** `runCurrent` and `holdCurrent` passed to `setup()` are
+  applied in `NORMAL`, `PID` and `COMPLIANT` modes. In `DROPIN` they are stored
+  in the EEPROM drop-in settings, and a valid EEPROM record takes precedence.
+- **Microstepping and setup units:** `setMicrostepping()` accepts 1, 2, 4, 8,
+  16, 32, 64, 128 or 256. `setup()` with no explicit steps/rev uses
+  `motorFullSteps * getMicrostepping()`. Legacy calls such as
+  `setup(NORMAL, 3200.0f)` select 16 microsteps when consistent; an explicit
+  value that conflicts with a previous `setMicrostepping()` makes `setup()`
+  return `false`. Ramp limits and speeds are in current microsteps per second.
 - **DROPIN settings are persistent:** a valid EEPROM record overrides the
   gains/currents/invert passed to `setup()`. Tune through the CLI or clear the
   EEPROM record; there is no public erase API. `setup(DROPIN, ...)` waits 10 s
@@ -126,15 +141,18 @@ Examples are grouped by purpose in the manual:
   moves the motor briefly for the connector orientation check and sets the
   encoder home. Keep the shaft free at reset.
 - **TMC22xx read-back:** `Tmc22xx::readRegister()` is available for diagnostics
-  (IFCNT, DRV_STATUS, configuration registers). Current getters still return the
-  stored configuration codes rather than reading the driver.
+  (IFCNT, DRV_STATUS, configuration registers), and microstepping changes are
+  verified by reading GCONF/CHOPCONF back. Current getters still return the
+  stored configuration codes rather than reading the driver. TMC2208 boards do
+  not support the TMC2209 SpreadCycle chopper used by `COMPLIANT` mode.
 - **No direct-current torque/vector control:** the TMC2209 is step/dir only. `COMPLIANT` mode is a lower-bandwidth load-angle software spring; expect coarser torque and limited speed compared with the uStepper S32. No Modbus on this board/library.
 
 ### COMPLIANT mode notes
 
-`COMPLIANT` mode needs 16 microsteps/full step (`setup(COMPLIANT, 3200.0f, ...)`
-with `setMotorFullSteps(200)`); the driver is reconfigured to that resolution,
-SpreadCycle and no interpolation at setup. Stiffness and torque limit are
+`COMPLIANT` mode recommends 16 microsteps/full step (`setMotorFullSteps(200)`,
+`setMicrostepping(16)`, then `setup(COMPLIANT, ...)`); other resolutions are
+accepted, but higher settings reduce the available shaft speed. The driver is
+reconfigured to SpreadCycle and no interpolation at setup. Stiffness and torque limit are
 percent of the run-current maximum torque. The examples use 40 % run / 15 %
 hold current: `compliantService()` keeps the hold current while the shaft is
 stationary and the spring demand fits well inside the hold-current capability,
@@ -146,10 +164,10 @@ reliable over the full TMC2209 baud range and temperature.
 
 The two compliant examples mirror the uStepper S32 layout:
 
-- `Examples/CompliantPosition`: minimal setup with `MAX_TORQUE_PCT`,
+- `Examples/02_Control/CompliantPosition`: minimal setup with `MAX_TORQUE_PCT`,
   `YIELD_BAND_DEG`, `TARGET_DEG` and `RESPONSE_LEVEL` defines, no serial
   commands. It prints position, torque, load angle and target every 500 ms.
-- `Examples/CompliantPositionTuning`: interactive serial tuning with the same
+- `Examples/04_Advanced/CompliantPositionTuning`: interactive serial tuning with the same
   command names as the S32 `CompliantPositionTuning` example:
   `p<deg>`, `l<pct>`, `y<deg>`, `m<steps>,<torqueNm>,<currentA>`, `g<1..5>`,
   `k<kp>,<ki>`, `z`, `t0`, `s`, `h`. The 8b has no integral action, so `ki` is
@@ -159,9 +177,7 @@ The two compliant examples mirror the uStepper S32 layout:
 
 The manual's [Troubleshooting](https://ustepper.com/docs/ustepper8b/html/troubleshooting.html)
 page covers upload/port issues, motion and PID problems, magnet diagnostics,
-stall/homing, drop-in CLI behaviour, servo outputs and checks notes on the
-checked-in examples (including a duplicate `stepper` declaration in `Continous`
-and an uninitialised first print in `LimitDetection`).
+stall/homing, drop-in CLI behaviour, servo outputs and verified example notes.
 
 ## Changelog
 

@@ -668,6 +668,9 @@ public:
 	int8_t compliantDirSign = 1;                   // encoder sign relative to CW steps
 	uint16_t motorFullSteps = 200;                 // full steps per revolution
 	float electricalStepsPerCycle = 64.0f;         // microsteps per electrical cycle
+	uint16_t microSteps = 256;                     // user-selectable microsteps per full step
+	bool microsteppingSpecified = false;           // setMicrostepping() called before setup()
+	bool configured = false;                       // setup() completed successfully
 
 	/**
 	 * @brief      Constructor of uStepper 8b class
@@ -693,11 +696,17 @@ public:
 	 *             acceleration used by the stepper algorithm. The algorithm is
 	 *             a second order acceleration profile, meaning that the
 	 *             acceleration only assumes three values; -a, 0 and a, with a
-	 *             being the acceleration set by this function.
+	 *             being the acceleration set by this function. The value is
+	 *             validated and clamped to a safe range. Non-finite values are
+	 *             rejected without changing the current setting.
 	 *
-	 * @param      accel  - Maximum acceleration in steps/s^2
+	 * @param      accel  - Maximum acceleration in steps/s^2 (microsteps/s^2)
+	 * @return     true when applied unchanged, false when rejected or clamped
 	 */
-	void setMaxAcceleration(float accel);
+	bool setMaxAcceleration(float accel);
+
+	/** Return the applied maximum acceleration in steps/s^2. */
+	float getMaxAcceleration(void) const;
 
 	/**
 	 * @brief      Sets the maximum rotational velocity of the motor
@@ -706,10 +715,33 @@ public:
 	 *             allowed to run. The rotational velocity of the motor will
 	 *             gradually be ramped up to the value set by this function, by
 	 *             the stepper acceleration profile implemented in this library.
+	 *             The value is validated and clamped to the range supported by
+	 *             the step generator.
 	 *
 	 * @param      vel   - Maximum rotational velocity of the motor in steps/s
+	 * @return     true when applied unchanged, false when rejected or clamped
 	 */
-	void setMaxVelocity(float vel);
+	bool setMaxVelocity(float vel);
+
+	/** Return the applied maximum velocity in steps/s. */
+	float getMaxVelocity(void) const;
+
+	/**
+	 * @brief      Select the microstep resolution.
+	 *
+	 *             Valid values are powers of two from 1 to 256; the default is
+	 *             256. It may be called before setup() or while the motor is
+	 *             stationary after setup(). DROPIN mode requires the resolution
+	 *             to be selected before setup().
+	 *
+	 * @param      microstepsPerFullStep  Microsteps per full step
+	 * @return     true when accepted and applied; false when invalid, unsafe
+	 *             at this time, or the driver readback failed
+	 */
+	bool setMicrostepping(uint16_t microstepsPerFullStep);
+
+	/** Return the selected microsteps per full step. */
+	uint16_t getMicrostepping(void) const { return this->microSteps; }
 
 	/**
 	 * @brief      Make the motor rotate continuously
@@ -810,12 +842,14 @@ public:
 	 *                              	dropin compatible to the stepstick. Pass the
 	 *                              	constant "PID", to enable PID feature for
 	 *                              	regular movement functions, such as
-	 *                              	moveSteps()
-	 * @param[in]  stepsPerRevolution  	This parameter should be set to
-	 *                              	the steps/revolution which is 16 * steppper steps/revolution.
-	 *									For a 1.8deg stepper this is 16 * 200 = 3200.
-	 *									In Drop-in this number should be set to the microstep setting
-	 *									of the controller (e.g. 16).
+	 *                              	moveSteps(), or "COMPLIANT" for the
+	 *                              	load-angle spring position mode.
+	 * @param[in]  stepsPerRevolution  	Steps per revolution. Leave at 0 to use
+	 *                              	motorFullSteps * getMicrostepping(). An
+	 *                              	explicit value must resolve to a supported
+	 *                              	power-of-two microstepping resolution and
+	 *                              	retain compatibility with old sketches
+	 *                              	that pass 3200 for 16 microsteps.
 	 * @param[in]  pTerm           		The proportional coefficent of the PID
 	 *                              	controller
 	 * @param[in]  iTerm            	The integral coefficent of the PID
@@ -830,11 +864,13 @@ public:
 	 *									this has no effect for other modes than dropin
 	 * @param[in]  runCurrent       	Sets the current (in percent) to use while motor is running.
 	 * @param[in]  holdCurrent      	Sets the current (in percent) to use while motor is NOT running
+	 * @return     true when the configuration was applied; false when invalid
+	 *             or the driver could not be configured
 	 */
-	void setup(	uint8_t mode = NORMAL, 
-				float stepsPerRevolution = 3200.0, 
-				float pTerm = 0.75, 
-				float iTerm = 3.0, 
+	bool setup(	uint8_t mode = NORMAL,
+				float stepsPerRevolution = 0.0f,
+				float pTerm = 0.75,
+				float iTerm = 3.0,
 				float dTerm = 0.0,
 				bool setHome = true,
 				uint8_t invert = 0,
@@ -916,7 +952,9 @@ public:
 	/** Zero the compliant position at the current shaft angle. */
 	void zeroCompliantPosition(void);
 
-	/** Set the motor full steps per revolution (200 default, 400 for 0.9 deg). */
+	/** Set the motor full steps per revolution (200 default, 400 for 0.9 deg).
+	 *  Call before setup(); after setup a stationary call rescales step-based
+	 *  position state while keeping the shaft reference unchanged. */
 	void setMotorFullSteps(uint16_t fullSteps);
 
 	/** Last measured electrical load angle in degrees. */
@@ -1084,6 +1122,14 @@ public:
 	void dropinPrintHelp();
 
 private:
+
+	/** Recalculate step, angle and RPM conversion factors from motorFullSteps
+	 *  and the selected microstepping resolution. */
+	void updateConversionConstants(void);
+
+	/** Rescale step-based position state for a change in steps per revolution.
+	 *  Must be called with interrupts disabled while the motor is stationary. */
+	bool rescaleStepCoordinates(double scale);
 
 	/**
 	 * @brief      	This method is used internally for stall detection.

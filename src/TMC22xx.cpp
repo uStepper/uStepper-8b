@@ -26,6 +26,23 @@ void tmc_uart_send_byte(uint8_t value);
 int16_t tmc_uart_read_byte(void);
 }
 
+static int8_t mresFromMicrosteps(uint16_t microstepsPerFullStep)
+{
+	switch(microstepsPerFullStep)
+	{
+		case 256: return 0;
+		case 128: return 1;
+		case 64:  return 2;
+		case 32:  return 3;
+		case 16:  return 4;
+		case 8:   return 5;
+		case 4:   return 6;
+		case 2:   return 7;
+		case 1:   return 8;
+		default:  return -1;
+	}
+}
+
 uint8_t Tmc22xx::calcCRC(uint8_t datagram[], uint8_t len) {
 	uint8_t crc = 0;
 	for (uint8_t i = 0; i < len; i++) {
@@ -129,73 +146,101 @@ bool Tmc22xx::readRegister(uint8_t address, int32_t *value)
 
 Tmc22xx::Tmc22xx(void)
 {
-
+	this->gconf = R00 | TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK;
+	this->chopconf = R6C;
+	this->microsteps = 0;
 }
 
 void Tmc22xx::setup(void)
 {
-	int32_t registerSetting;
-
 	DDRD |= (1 << 4);			//Set Enable as output
 	DDRD |= (1 << 7);			//Set Step pin as output
 	DDRB |= (1 << 2);			//Set Dir pin as Output
 
 	this->disableDriver();
 	this->uartInit();
-	registerSetting = R00;
-	registerSetting |= TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK ;
-	this->writeRegister(TMC22xx_GCONF, registerSetting);
-	registerSetting = 5000;
-	this->writeRegister(TMC22xx_TPWMTHRS, registerSetting);
+	this->gconf = R00 | TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK;
+	this->chopconf = R6C;
+	this->microsteps = 0;
+	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
+	this->writeRegister(TMC22xx_CHOPCONF, (int32_t)this->chopconf);
+	this->writeRegister(TMC22xx_TPWMTHRS, 5000);
 	this->setCurrent(60,30);
-	this->setVelocity(0);	
+	this->setVelocity(0);
+}
+
+bool Tmc22xx::setMicrostepping(uint16_t microstepsPerFullStep)
+{
+	int8_t mres = mresFromMicrosteps(microstepsPerFullStep);
+	if(mres < 0)
+	{
+		return false;
+	}
+	if(microstepsPerFullStep == this->microsteps)
+	{
+		return true;
+	}
+
+	uint32_t oldGconf = this->gconf;
+	uint32_t oldChopconf = this->chopconf;
+
+	this->gconf |= TMC22xx_MSTEP_REG_SELECT_MASK;
+	this->chopconf &= ~TMC22xx_MRES_MASK;
+	this->chopconf |= ((uint32_t)mres << TMC22xx_MRES_SHIFT);
+	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
+	this->writeRegister(TMC22xx_CHOPCONF, (int32_t)this->chopconf);
+
+	int32_t readGconf = 0;
+	int32_t readChopconf = 0;
+	bool ok = this->readRegister(TMC22xx_GCONF, &readGconf) &&
+			  this->readRegister(TMC22xx_CHOPCONF, &readChopconf) &&
+			  (((uint32_t)readGconf & TMC22xx_MSTEP_REG_SELECT_MASK) != 0) &&
+			  (((uint32_t)readChopconf & TMC22xx_MRES_MASK) ==
+			   ((uint32_t)mres << TMC22xx_MRES_SHIFT));
+	if(!ok)
+	{
+		this->gconf = oldGconf;
+		this->chopconf = oldChopconf;
+		this->writeRegister(TMC22xx_GCONF, (int32_t)oldGconf);
+		this->writeRegister(TMC22xx_CHOPCONF, (int32_t)oldChopconf);
+		return false;
+	}
+
+	this->microsteps = microstepsPerFullStep;
+	return true;
 }
 
 void Tmc22xx::configureTorqueMode(uint16_t microstepsPerFullStep)
 {
-	// CHOPCONF.MRES encoding: 0=256, 1=128, 2=64, 3=32, 4=16, 5=8, 6=4, 7=2, 8=full step
-	uint8_t mres;
-	if(microstepsPerFullStep >= 256) mres = 0;
-	else if(microstepsPerFullStep >= 128) mres = 1;
-	else if(microstepsPerFullStep >= 64) mres = 2;
-	else if(microstepsPerFullStep >= 32) mres = 3;
-	else if(microstepsPerFullStep >= 16) mres = 4;
-	else if(microstepsPerFullStep >= 8) mres = 5;
-	else if(microstepsPerFullStep >= 4) mres = 6;
-	else if(microstepsPerFullStep >= 2) mres = 7;
-	else mres = 8;
+	int8_t mres = mresFromMicrosteps(microstepsPerFullStep);
+	if(mres < 0)
+	{
+		return;
+	}
 
-	int32_t gconf = R00 | TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK |
-					TMC22xx_EN_SPREADCYCLE_MASK | TMC22xx_MSTEP_REG_SELECT_MASK;
-	this->writeRegister(TMC22xx_GCONF, gconf);
-
-	// Explicit microstep resolution (independent of the MS pins) and no
-	// 256-microstep interpolation, so the current vector is always at the
-	// commanded step position.
-	int32_t chopconf = (R6C & ~(TMC22xx_INTPOL_MASK | TMC22xx_MRES_MASK)) |
-					   (((int32_t)mres) << TMC22xx_MRES_SHIFT);
-	this->writeRegister(TMC22xx_CHOPCONF, chopconf);
-
-	// SpreadCycle at all speeds; StealthChop is voltage PWM and is not
-	// suitable for this load-angle loop.
+	// SpreadCycle at all speeds and no 256-microstep interpolation, so the
+	// current vector is always at the commanded step position. Preserve the
+	// direction and other configuration bits.
+	this->gconf |= TMC22xx_EN_SPREADCYCLE_MASK | TMC22xx_MSTEP_REG_SELECT_MASK;
+	this->chopconf &= ~(TMC22xx_INTPOL_MASK | TMC22xx_MRES_MASK);
+	this->chopconf |= ((uint32_t)mres << TMC22xx_MRES_SHIFT);
+	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
+	this->writeRegister(TMC22xx_CHOPCONF, (int32_t)this->chopconf);
 	this->writeRegister(TMC22xx_TPWMTHRS, 0);
+	this->microsteps = microstepsPerFullStep;
 }
 
 void Tmc22xx::invertDirection(bool normal)
 {
-	cli();
-	int32_t registerSetting;
-	registerSetting = R00;
 	if(normal == NORMALDIRECTION)
 	{
-		registerSetting |= TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK;
+		this->gconf &= ~TMC22xx_SHAFT_MASK;
 	}
 	else
 	{
-		registerSetting |= TMC22xx_PDN_DISABLE_MASK | TMC22xx_INDEX_STEP_MASK | TMC22xx_SHAFT_MASK;
+		this->gconf |= TMC22xx_SHAFT_MASK;
 	}
-	this->writeRegister(TMC22xx_GCONF, registerSetting);
-	sei();
+	this->writeRegister(TMC22xx_GCONF, (int32_t)this->gconf);
 }
 
 void Tmc22xx::enableDriver(void)

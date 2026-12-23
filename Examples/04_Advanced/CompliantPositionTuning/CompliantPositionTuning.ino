@@ -358,7 +358,12 @@ void setup()
 
 	Serial.println(F("uStepper 8b compliant position example (tuning)"));
 	stepper.setMotorFullSteps(200);
-	stepper.setup(COMPLIANT, 3200.0f, 0.75f, 3.0f, 0.0f, true, 0, 40, 15);
+	stepper.setMicrostepping(16);
+	if(!stepper.setup(COMPLIANT, 0.0f, 0.75f, 3.0f, 0.0f, true, 0, 40, 15))
+	{
+		Serial.println(F("Setup failed"));
+		while(1);
+	}
 	torqueLimitPct = 100.0f;
 	savedTorqueLimitPct = torqueLimitPct;
 	yieldBandDeg = 2.0f;

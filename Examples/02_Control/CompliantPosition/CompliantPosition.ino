@@ -15,9 +15,9 @@
  * the S32).
  *
  * Advanced interactive tuning is available in
- * Examples/CompliantPositionTuning/CompliantPositionTuning.ino. It uses the
- * same serial command names as the uStepper S32 CompliantPositionTuning
- * example.
+ * Examples/04_Advanced/CompliantPositionTuning/CompliantPositionTuning.ino.
+ * It uses the same serial command names as the uStepper S32
+ * CompliantPositionTuning example.
  *
  * (C) uStepper ApS - www.ustepper.com
  * Released under Creative Commons Attribution-NonCommercial-ShareAlike 4.0
@@ -29,6 +29,7 @@
 uStepper8b stepper;
 
 #define FULL_STEPS_PER_REV 200
+#define MICROSTEPS_PER_FULL_STEP 16  // 16 is recommended for COMPLIANT mode
 #define RATED_TORQUE_NM    0.42f
 #define RATED_CURRENT_A    1.7f
 #define MAX_TORQUE_PCT     40.0f   // strict counter-torque limit, % of run-current scale
@@ -57,8 +58,13 @@ void setup()
 	Serial.begin(115200);
 
 	stepper.setMotorFullSteps(FULL_STEPS_PER_REV);
-	stepper.setup(COMPLIANT, 3200.0f, 0.75f, 3.0f, 0.0f, true, 0,
-				  RUN_CURRENT_PCT, HOLD_CURRENT_PCT);
+	stepper.setMicrostepping(MICROSTEPS_PER_FULL_STEP);
+	if(!stepper.setup(COMPLIANT, 0.0f, 0.75f, 3.0f, 0.0f, true, 0,
+					  RUN_CURRENT_PCT, HOLD_CURRENT_PCT))
+	{
+		Serial.println(F("Setup failed"));
+		while(1);
+	}
 	stepper.setCompliantTorqueLimit(MAX_TORQUE_PCT);
 	stepper.setCompliantStiffness(compliantStiffness(MAX_TORQUE_PCT, YIELD_BAND_DEG, RESPONSE_LEVEL));
 	stepper.setCompliantMaxLoadAngle(60.0f);

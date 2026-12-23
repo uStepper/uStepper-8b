@@ -1,5 +1,5 @@
 #######################################
-# Syntax Coloring Map For uStepper S-lite
+# Syntax Coloring Map For uStepper 8b
 #######################################
 
 #######################################
@@ -12,6 +12,8 @@ uStepperEncoder	KEYWORD1
 i2cMaster	KEYWORD1
 i2cSlave	KEYWORD1
 TMC2208	KEYWORD1
+TMC2209	KEYWORD1
+Tmc22xx	KEYWORD1
 uStepperServo	KEYWORD1
 
 #######################################
@@ -27,6 +29,23 @@ getAngleMovedRaw	KEYWORD2
 setHome	KEYWORD2
 setMaxAcceleration	KEYWORD2
 setMaxVelocity	KEYWORD2
+getMaxAcceleration	KEYWORD2
+getMaxVelocity	KEYWORD2
+setMicrostepping	KEYWORD2
+getMicrostepping	KEYWORD2
+setMotorFullSteps	KEYWORD2
+compliantService	KEYWORD2
+setCompliantCurrent	KEYWORD2
+setCompliantPosition	KEYWORD2
+setCompliantStiffness	KEYWORD2
+setCompliantTorqueLimit	KEYWORD2
+setCompliantMaxLoadAngle	KEYWORD2
+zeroCompliantPosition	KEYWORD2
+getCompliantLoadAngle	KEYWORD2
+getCompliantTorque	KEYWORD2
+getCompliantTarget	KEYWORD2
+configureTorqueMode	KEYWORD2
+readRegister	KEYWORD2
 runContinous	KEYWORD2
 moveSteps	KEYWORD2
 hardStop	KEYWORD2
@@ -64,6 +83,7 @@ write	KEYWORD2
 PID	KEYWORD2
 DROPIN	KEYWORD2
 NORMAL	KEYWORD2
+COMPLIANT	KEYWORD2
 CW	KEYWORD2
 CCW	KEYWORD2
 SIXTEEN	KEYWORD2

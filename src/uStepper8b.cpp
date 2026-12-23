@@ -20,10 +20,80 @@
  */
 #include <uStepper8b.h>
 #include <math.h>
+#include <float.h>
 static_assert(__builtin_offsetof(uStepper8b, compliantStepCount) == 22, "stepGenerator.S offset mismatch");
 uStepper8b *pointer;
 volatile int32_t *p __attribute__((used));
 i2cMaster I2C(1);
+
+static const float MIN_MAX_VELOCITY = 0.5005f;
+static const float MAX_MAX_VELOCITY = STEPGENERATORFREQUENCY;
+static const float MIN_MAX_ACCELERATION = 1.0f;
+static const float MAX_MAX_ACCELERATION = 1000000.0f;
+
+static bool validMicrostepping(uint16_t microstepsPerFullStep)
+{
+	switch(microstepsPerFullStep)
+	{
+		case 1:
+		case 2:
+		case 4:
+		case 8:
+		case 16:
+		case 32:
+		case 64:
+		case 128:
+		case 256:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/** Convert a speed change into a step count without overflowing 32-bit
+ *  integer arithmetic. Returns 0 for invalid input and saturates at INT32_MAX. */
+static uint32_t rampStepCount(float fromSpeed, float toSpeed, float acceleration)
+{
+	double a = fabs((double)acceleration);
+	double v1 = fabs((double)fromSpeed);
+	double v0 = fabs((double)toSpeed);
+	if(!isfinite(a) || !isfinite(v1) || !isfinite(v0) || a <= 0.0)
+	{
+		return 0;
+	}
+	double distance = (v1 * v1 - v0 * v0) / (2.0 * a);
+	if(!(distance > 0.0) || !isfinite(distance))
+	{
+		return 0;
+	}
+	if(distance >= 2147483647.0)
+	{
+		return 2147483647UL;
+	}
+	return (uint32_t)distance;
+}
+
+static bool scalePositionInt32(int32_t value, double scale, int32_t *result)
+{
+	double scaled = (double)value * scale;
+	if(!isfinite(scaled) || scaled > 2147483647.0 || scaled < -2147483648.0)
+	{
+		return false;
+	}
+	*result = (int32_t)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+	return true;
+}
+
+static bool scalePositionFloat(float value, double scale, float *result)
+{
+	double scaled = (double)value * scale;
+	if(!isfinite(scaled) || scaled > FLT_MAX || scaled < -FLT_MAX)
+	{
+		return false;
+	}
+	*result = (float)scaled;
+	return true;
+}
 extern "C" {
 
 void INT0_vect(void)
@@ -89,7 +159,7 @@ void TIMER3_COMPA_vect(void)
 
 void TIMER1_COMPA_vect(void)
 	{
-		uint8_t data[2];
+		uint8_t data[2] = {0, 0};
 		uint16_t curAngle;
 		int16_t deltaAngle;
 		float posError = 0.0;
@@ -633,6 +703,8 @@ uint8_t uStepperEncoder::detectMagnet()
 uStepper8b::uStepper8b(float accel, float vel)
 {
 	this->state = STOP;
+	this->velocity = 1000.0f;
+	this->acceleration = 1000.0f;
 
 	this->setMaxVelocity(vel);
 	this->setMaxAcceleration(accel);
@@ -644,54 +716,212 @@ uStepper8b::uStepper8b(float accel, float vel)
 	DDRD |= (1 << 4);		//set enable pin to output
 }
 
-void uStepper8b::setMaxAcceleration(float accel)
+void uStepper8b::updateConversionConstants(void)
 {
-	this->acceleration = accel;
+	uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+	float stepsPerRevolution = (float)fullSteps * (float)this->microSteps;
 
-	if(this->state != STOP)
-	{
-		if(this->continous == 1)	//If motor was running continously
-		{
-			this->runContinous(this->direction);	//We should make it run continously again
-		}
-		else						//If motor still needs to perform some steps
-		{
-			this->moveSteps(abs(this->targetPosition - this->stepsSinceReset), this->direction, this->brake);	//we should make sure the motor gets to execute the remaining steps
-		}
-	}
+	this->stepConversion = stepsPerRevolution / 4096.0f;
+	this->angleToStep = stepsPerRevolution / 360.0f;
+	this->stepToAngle = 360.0f / stepsPerRevolution;
+	this->stepsPerSecondToRPM = 60.0f / stepsPerRevolution;
+	this->RPMToStepsPerSecond = stepsPerRevolution / 60.0f;
+	this->RPMToStepDelay = STEPGENERATORFREQUENCY / this->RPMToStepsPerSecond;
+	this->electricalStepsPerCycle = 4.0f * (float)this->microSteps;
 }
 
-void uStepper8b::setMaxVelocity(float vel)
+bool uStepper8b::setMaxAcceleration(float accel)
 {
-
-	if(vel < 0.5005)
+	if(!isfinite((double)accel))
 	{
-		this->velocity = 0.5005;			//Limit velocity in order to not overflow delay variable
-
+		return false;
 	}
 
-	else if(vel > 100000.0)
+	float applied = accel;
+	bool ok = true;
+	if(applied < MIN_MAX_ACCELERATION)
 	{
-		this->velocity = 100000.0;			//limit velocity in order to not underflow delay variable
+		applied = MIN_MAX_ACCELERATION;
+		ok = false;
+	}
+	else if(applied > MAX_MAX_ACCELERATION)
+	{
+		applied = MAX_MAX_ACCELERATION;
+		ok = false;
 	}
 
-	else
+	if(applied != this->acceleration)
 	{
-		this->velocity = vel;
-	}
-
-	if(this->state != STOP)		//If motor was running, we should make sure it runs again
-	{
-		
-		if(this->continous == 1)	//If motor was running continously
+		this->acceleration = applied;
+		if(this->state != STOP)
 		{
-			this->runContinous(this->direction);	//We should make it run continously again
-		}
-		else					//If motor still needs to perform some steps
-		{
-			this->moveSteps(abs(this->targetPosition - this->stepsSinceReset), this->direction, this->brake);	//we should make sure the motor gets to execute the remaining steps
+			if(this->continous == 1)
+			{
+				this->runContinous(this->direction);
+			}
+			else
+			{
+				this->moveSteps(abs(this->targetPosition - this->stepsSinceReset), this->direction, this->brake);
+			}
 		}
 	}
+	return ok;
+}
+
+float uStepper8b::getMaxAcceleration(void) const
+{
+	return this->acceleration;
+}
+
+bool uStepper8b::setMaxVelocity(float vel)
+{
+	if(!isfinite((double)vel))
+	{
+		return false;
+	}
+
+	float applied = vel;
+	bool ok = true;
+	if(applied < MIN_MAX_VELOCITY)
+	{
+		applied = MIN_MAX_VELOCITY;
+		ok = false;
+	}
+	else if(applied > MAX_MAX_VELOCITY)
+	{
+		applied = MAX_MAX_VELOCITY;
+		ok = false;
+	}
+
+	if(applied != this->velocity)
+	{
+		this->velocity = applied;
+		if(this->state != STOP)
+		{
+			if(this->continous == 1)
+			{
+				this->runContinous(this->direction);
+			}
+			else
+			{
+				this->moveSteps(abs(this->targetPosition - this->stepsSinceReset), this->direction, this->brake);
+			}
+		}
+	}
+	return ok;
+}
+
+float uStepper8b::getMaxVelocity(void) const
+{
+	return this->velocity;
+}
+
+bool uStepper8b::setMicrostepping(uint16_t microstepsPerFullStep)
+{
+	if(!validMicrostepping(microstepsPerFullStep))
+	{
+		return false;
+	}
+
+	if(!this->configured)
+	{
+		this->microSteps = microstepsPerFullStep;
+		this->microsteppingSpecified = true;
+		return true;
+	}
+
+	if(microstepsPerFullStep == this->microSteps)
+	{
+		return true;
+	}
+	if(this->mode == DROPIN)
+	{
+		return false;
+	}
+
+	uint8_t sreg = SREG;
+	cli();
+	if(this->state != STOP || fabs((double)this->currentPidSpeed) > 0.01 ||
+	   (TCCR3B & (1 << CS30)) != 0 || this->pidError != 0)
+	{
+		SREG = sreg;
+		return false;
+	}
+
+	double scale = (double)microstepsPerFullStep / (double)this->microSteps;
+	if(!this->driver.setMicrostepping(microstepsPerFullStep))
+	{
+		SREG = sreg;
+		return false;
+	}
+
+	uint16_t oldMicroSteps = this->microSteps;
+	this->microSteps = microstepsPerFullStep;
+	if(!this->rescaleStepCoordinates(scale))
+	{
+		this->microSteps = oldMicroSteps;
+		this->driver.setMicrostepping(oldMicroSteps);
+		SREG = sreg;
+		return false;
+	}
+	this->microsteppingSpecified = true;
+	SREG = sreg;
+	return true;
+}
+
+bool uStepper8b::rescaleStepCoordinates(double scale)
+{
+	int32_t newStepsSinceReset;
+	int32_t newTargetPosition;
+	int32_t newCompliantStepCount;
+	float newPidTargetPosition;
+	float newPidStepsSinceReset;
+	float newCompliantTargetPosition;
+	float newCompliantRotorOffset;
+	float newCompliantPrevRotorCw;
+	float newCompliantLastRotorCw;
+	float newCompliantRotorSlowCw;
+	float newCompliantMotionRefCw;
+
+	bool ok = scalePositionInt32(this->stepsSinceReset, scale, &newStepsSinceReset) &&
+			  scalePositionInt32(this->targetPosition, scale, &newTargetPosition) &&
+			  scalePositionInt32(this->compliantStepCount, scale, &newCompliantStepCount) &&
+			  scalePositionFloat(this->pidTargetPosition, scale, &newPidTargetPosition) &&
+			  scalePositionFloat(this->pidStepsSinceReset, scale, &newPidStepsSinceReset) &&
+			  scalePositionFloat(this->compliantTargetPosition, scale, &newCompliantTargetPosition) &&
+			  scalePositionFloat(this->compliantRotorOffset, scale, &newCompliantRotorOffset) &&
+			  scalePositionFloat(this->compliantPrevRotorCw, scale, &newCompliantPrevRotorCw) &&
+			  scalePositionFloat(this->compliantLastRotorCw, scale, &newCompliantLastRotorCw) &&
+			  scalePositionFloat(this->compliantRotorSlowCw, scale, &newCompliantRotorSlowCw) &&
+			  scalePositionFloat(this->compliantMotionRefCw, scale, &newCompliantMotionRefCw);
+	if(!ok)
+	{
+		return false;
+	}
+
+	this->updateConversionConstants();
+	this->stepsSinceReset = newStepsSinceReset;
+	this->targetPosition = newTargetPosition;
+	this->compliantStepCount = newCompliantStepCount;
+	this->pidTargetPosition = newPidTargetPosition;
+	this->pidStepsSinceReset = newPidStepsSinceReset;
+	this->compliantTargetPosition = newCompliantTargetPosition;
+	this->compliantRotorOffset = newCompliantRotorOffset;
+	this->compliantPrevRotorCw = newCompliantPrevRotorCw;
+	this->compliantLastRotorCw = newCompliantLastRotorCw;
+	this->compliantRotorSlowCw = newCompliantRotorSlowCw;
+	this->compliantMotionRefCw = newCompliantMotionRefCw;
+
+	this->cntSinceLastStep = 0;
+	this->stepDelay = 20000;
+	this->currentPidSpeed = 0.0f;
+	this->currentPidAcceleration = 0.0f;
+	this->pidError = 0;
+	this->decelToAccelThreshold = this->targetPosition;
+	this->accelToCruiseThreshold = this->targetPosition;
+	this->cruiseToDecelThreshold = this->targetPosition;
+	this->decelToStopThreshold = this->targetPosition;
+	return true;
 }
 
 void uStepper8b::runContinous(bool dir)
@@ -715,14 +945,14 @@ void uStepper8b::runContinous(bool dir)
 		initialDecelSteps = 0;
 		tempState = ACCEL;						//We should just run at cruise speed
 		startVelocity = 0.0;//sqrt(2.0*this->acceleration);	//number of interrupts before the first step should be performed.
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 
 	}
 	else if((dir == CW && curVel < 0) || (dir == CCW && curVel > 0))									//If motor turns CCW and should turn CW, or if motor turns CW and shoÃºld turn CCW
 	{
 		tempState = INITDECEL;									//We should decelerate the motor to full stop
-		initialDecelSteps = (uint32_t)((curVel*curVel)/(2.0*this->acceleration));		//the amount of steps needed to bring the motor to full stop. (S = (V^2 - V0^2)/(2*-a)))
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));									//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		initialDecelSteps = rampStepCount(curVel, 0.0f, this->acceleration);		//the amount of steps needed to bring the motor to full stop. (S = (V^2 - V0^2)/(2*-a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);									//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 		startVelocity = curVel;//sqrt((curVel*curVel) + 2.0*this->acceleration);	//number of interrupts before the first step should be performed.
 	}
 	else if((dir == CW && curVel > 0) || (dir == CCW && curVel < 0))												//If the motor is currently rotating the same direction as the desired direction
@@ -731,14 +961,14 @@ void uStepper8b::runContinous(bool dir)
 		if(abs(curVel) > this->velocity)						//If current velocity is greater than desired velocity
 		{
 			tempState = INITDECEL;						//We need to decelerate the motor to desired velocity
-			initialDecelSteps = (uint32_t)(((abs(curVel)*abs(curVel)) - (this->velocity*this->velocity))/(2.0*this->acceleration));		//Number of steps to bring the motor down from current speed to max speed (S = (V^2 - V0^2)/(2*-a)))
+			initialDecelSteps = rampStepCount(curVel, this->velocity, this->acceleration);		//Number of steps to bring the motor down from current speed to max speed (S = (V^2 - V0^2)/(2*-a)))
 			accelSteps = 0;						//No acceleration phase is needed
 		}
 
 		else if(abs(curVel) < this->velocity)					//If the current velocity is less than the desired velocity
 		{
 			tempState = ACCEL;							//Start accelerating
-			accelSteps = (uint32_t)(((this->velocity*this->velocity) - (abs(curVel)*abs(curVel)))/(2.0*this->acceleration));	//Number of Steps needed to accelerate from current velocity to full speed
+			accelSteps = rampStepCount(this->velocity, curVel, this->acceleration);	//Number of Steps needed to accelerate from current velocity to full speed
 			initialDecelSteps = 0;
 		}
 
@@ -754,7 +984,7 @@ void uStepper8b::runContinous(bool dir)
 		initialDecelSteps = 0;
 		tempState = ACCEL;						//We should just run at cruise speed
 		startVelocity = 0.0;//sqrt(2.0*this->acceleration);	//number of interrupts before the first step should be performed.
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 	}
 	cli();
 		this->direction = dir;
@@ -859,7 +1089,7 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 	if(this->state == STOP)								//If motor is currently at full stop (state = STOP)
 	{
 		state = ACCEL;
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 				//No initial deceleration phase needed
 
 		if(accelSteps > (totalSteps >> 1))	//If we need to accelerate for longer than half of the total steps, we need to start decelerating before we reach max speed
@@ -879,8 +1109,8 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 	else if((dir == CW && curVel < 0) || (dir == CCW && curVel > 0))									//If motor turns CCW and should turn CW, or if motor turns CW and shoÃºld turn CCW
 	{
 		state = INITDECEL;									//We should decelerate the motor to full stop
-		initialDecelSteps = (uint32_t)((curVel*curVel)/(2.0*this->acceleration));		//the amount of steps needed to bring the motor to full stop. (S = (V^2 - V0^2)/(2*-a)))
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));									//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		initialDecelSteps = rampStepCount(curVel, 0.0f, this->acceleration);		//the amount of steps needed to bring the motor to full stop. (S = (V^2 - V0^2)/(2*-a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);									//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 		totalSteps += initialDecelSteps;				//Add the steps used for initial deceleration to the totalSteps variable, since we moved this number of steps, passed the initial position, and therefore need to move this amount of steps extra, in the desired direction
 
 		if(accelSteps > (totalSteps >> 1))			//If we need to accelerate for longer than half of the total steps, we need to start decelerating before we reach max speed
@@ -902,9 +1132,9 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 		if(abs(curVel) > this->velocity)	//If current velocity is greater than desired velocity
 		{
 			state = INITDECEL;	//We need to decelerate the motor to desired velocity
-			initialDecelSteps = (uint32_t)(((abs(curVel)*abs(curVel)) - (this->velocity*this->velocity))/(2.0*this->acceleration));		//Number of steps to bring the motor down from current speed to max speed (S = (V^2 - V0^2)/(2*-a)))
+			initialDecelSteps = rampStepCount(curVel, this->velocity, this->acceleration);		//Number of steps to bring the motor down from current speed to max speed (S = (V^2 - V0^2)/(2*-a)))
 			accelSteps = 0;	//No acceleration phase is needed
-			decelSteps = (uint32_t)((this->velocity*this->velocity)/(2.0*this->acceleration));	//Number of steps needed to decelerate the motor from top speed to full stop 
+			decelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps needed to decelerate the motor from top speed to full stop
 			if(totalSteps <= (initialDecelSteps + decelSteps))
 			{
 				cruiseSteps = 0;
@@ -918,7 +1148,7 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 		else if(abs(curVel) < this->velocity)	//If current velocity is less than desired velocity
 		{
 			state = ACCEL;			//Start accelerating
-			accelSteps = (int32_t)((((this->velocity*this->velocity) - abs(curVel)*abs(curVel)))/(2.0*this->acceleration));	//Number of Steps needed to accelerate from current velocity to full speed
+			accelSteps = rampStepCount(this->velocity, curVel, this->acceleration);	//Number of Steps needed to accelerate from current velocity to full speed
 
 			if(accelSteps > (totalSteps >> 1))			//If we need to accelerate for longer than half of the total steps, we need to start decelerating before we reach max speed
 			{
@@ -939,7 +1169,7 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 		else						//If current velocity is equal to desired velocity
 		{
 			state = CRUISE;	//We are already at desired speed, therefore we start at cruise phase
-			decelSteps = (int32_t)((this->velocity*this->velocity)/(2.0*this->acceleration));	//Number of steps needed to decelerate the motor from top speed to full stop
+			decelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps needed to decelerate the motor from top speed to full stop
 			accelSteps = 0;	//No acceleration phase needed
 			initialDecelSteps = 0;		//No initial deceleration phase needed
 
@@ -957,7 +1187,7 @@ void uStepper8b::moveSteps(int32_t steps, bool dir, bool holdMode)
 	else
 	{
 		state = ACCEL;
-		accelSteps = (uint32_t)((this->velocity * this->velocity)/(2.0*this->acceleration));	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
+		accelSteps = rampStepCount(this->velocity, 0.0f, this->acceleration);	//Number of steps to bring the motor to max speed (S = (V^2 - V0^2)/(2*a)))
 				//No initial deceleration phase needed
 
 		if(accelSteps > (totalSteps >> 1))	//If we need to accelerate for longer than half of the total steps, we need to start decelerating before we reach max speed
@@ -1095,7 +1325,7 @@ void uStepper8b::softStop(bool holdMode)
 
 	cli();
 	curVel = this->currentPidSpeed;
-	decelSteps = (uint32_t)((curVel*curVel)/(2.0*this->acceleration));
+	decelSteps = rampStepCount(curVel, 0.0f, this->acceleration);
 	if(this->direction == CW)
 	{
 		this->targetPosition = this->stepsSinceReset + decelSteps;
@@ -1137,21 +1367,33 @@ void uStepper8b::softStop(bool holdMode)
 
 void uStepper8b::checkConnectorOrientation(uint8_t mode)
 {
-	uint8_t data[2], i;
+	uint8_t data[2];
+	uint16_t i;
 	uint16_t angle;
 	int16_t angleDiff[3];
+	uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+	uint32_t totalSteps = (uint32_t)fullSteps * (uint32_t)this->microSteps;
+	uint16_t testSteps = (uint16_t)(((totalSteps * 3UL) + 360UL) / 720UL); // about 1.5 degrees
+	if(testSteps < 4)
+	{
+		testSteps = 4;
+	}
+	else if(testSteps > 240)
+	{
+		testSteps = 240;
+	}
 
 	I2C.read(ENCODERADDR, ANGLE, 2, data);
 	angle = (((uint16_t)data[0]) << 8 ) | (uint16_t)data[1];
 
 	PORTB &= ~(1 << 2);
 
-	for(i = 0; i < 50; i++)
+	for(i = 0; i < testSteps; i++)
 	{
 		PORTD |= (1 << 7);
 		delayMicroseconds(1);
 		PORTD &= ~(1 << 7);
-		_delay_ms(10);
+		_delay_ms(2);
 	}
 
 	angleDiff[0] = (int16_t)angle;
@@ -1163,12 +1405,12 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 
 	PORTB |= (1 << 2);
 
-	for(i = 0; i < 50; i++)
+	for(i = 0; i < testSteps; i++)
 	{
 		PORTD |= (1 << 7);
 		delayMicroseconds(1);
 		PORTD &= ~(1 << 7);
-		_delay_ms(10);
+		_delay_ms(2);
 	}
 
 	angleDiff[1] = (int16_t)angle;
@@ -1215,12 +1457,12 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 		rawBefore = (((uint16_t)rawData[0]) << 8) | (uint16_t)rawData[1];
 
 		PORTB &= ~(1 << 2); // DIR low = CW
-		for(i = 0; i < 10; i++)
+		for(i = 0; i < testSteps; i++)
 		{
 			PORTD |= (1 << 7);
 			delayMicroseconds(1);
 			PORTD &= ~(1 << 7);
-			_delay_ms(10);
+			_delay_ms(2);
 		}
 
 		I2C.read(ENCODERADDR, ANGLE, 2, rawData);
@@ -1244,72 +1486,104 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 		}
 
 		PORTB |= (1 << 2);
-		for(i = 0; i < 10; i++)
+		for(i = 0; i < testSteps; i++)
 		{
 			PORTD |= (1 << 7);
 			delayMicroseconds(1);
 			PORTD &= ~(1 << 7);
-			_delay_ms(10);
+			_delay_ms(2);
 		}
 
 		TIMSK1 |= (1 << OCIE1A);
 	}
 }
 
-void uStepper8b::setup(	uint8_t mode = NORMAL, 
-				float stepsPerRevolution = 3200.0, 
-				float pTerm = 0.75, 
-				float iTerm = 3.0, 
-				float dTerm = 0.0,
-				bool setHome = true,
+bool uStepper8b::setup(	uint8_t mode,
+				float stepsPerRevolution,
+				float pTerm,
+				float iTerm,
+				float dTerm,
+				bool setHome,
 				uint8_t invert,
 				uint8_t runCurrent,
 				uint8_t holdCurrent)
 {
 	dropinCliSettings_t tempSettings;
 
+	if(mode != NORMAL && mode != DROPIN && mode != PID && mode != COMPLIANT)
+	{
+		return false;
+	}
+	if(!isfinite((double)stepsPerRevolution) || !isfinite((double)pTerm) ||
+	   !isfinite((double)iTerm) || !isfinite((double)dTerm))
+	{
+		return false;
+	}
+	if(runCurrent > 100 || holdCurrent > 100 || invert > 1)
+	{
+		return false;
+	}
+
+	uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+	if(stepsPerRevolution != 0.0f)
+	{
+		if(stepsPerRevolution < 0.0f)
+		{
+			return false;
+		}
+
+		uint16_t requestedMicrosteps;
+		if(stepsPerRevolution == (float)FULL || stepsPerRevolution == (float)HALF ||
+		   stepsPerRevolution == (float)QUARTER || stepsPerRevolution == (float)EIGHT ||
+		   stepsPerRevolution == (float)SIXTEEN)
+		{
+			// Preserve the original FULL/HALF/... setup constants.
+			requestedMicrosteps = (uint16_t)stepsPerRevolution;
+		}
+		else
+		{
+			double ratio = (double)stepsPerRevolution / (double)fullSteps;
+			double rounded = floor(ratio + 0.5);
+			if(rounded < 1.0 || rounded > 256.0 || fabs(ratio - rounded) > 0.0001)
+			{
+				return false;
+			}
+			requestedMicrosteps = (uint16_t)rounded;
+		}
+
+		if(!validMicrostepping(requestedMicrosteps))
+		{
+			return false;
+		}
+		if(this->microsteppingSpecified && requestedMicrosteps != this->microSteps)
+		{
+			return false;
+		}
+		this->microSteps = requestedMicrosteps;
+	}
+	else if(!validMicrostepping(this->microSteps))
+	{
+		return false;
+	}
+
 	p = &(this->stepsSinceReset);
 	this->pidDisabled = 1;
 	this->mode = mode;
 	this->compliantStepCount = 0;
-	this->encoder.setup();
-
 	this->state = STOP;
+
 	this->driver.setup();
+	if(!this->driver.setMicrostepping(this->microSteps))
+	{
+		this->driver.disableDriver();
+		this->configured = false;
+		return false;
+	}
 	this->driver.enableDriver();
 	_delay_ms(200);
 
-	if((uint16_t)stepsPerRevolution == FULL)
-	{
-		stepsPerRevolution = 200.0;
-	}
-	else if((uint16_t)stepsPerRevolution == HALF)
-	{
-		stepsPerRevolution = 400.0;
-	}
-	else if((uint16_t)stepsPerRevolution == QUARTER)
-	{
-		stepsPerRevolution = 800.0;
-	}
-	else if((uint16_t)stepsPerRevolution == EIGHT)
-	{
-		stepsPerRevolution = 1600.0;
-	}
-	else if((uint16_t)stepsPerRevolution == SIXTEEN)
-	{
-		stepsPerRevolution = 3200.0;
-	}
-
-	this->stepConversion = (float)(stepsPerRevolution)/4096.0;	//Calculate conversion coefficient from raw encoder data, to actual moved steps
-	this->angleToStep = ((float)(stepsPerRevolution))/360.0;	//Calculate conversion coefficient from angle to corresponding number of steps
-	this->stepToAngle = 360.0/((float)(stepsPerRevolution));	//Calculate conversion coefficient from steps to corresponding angle
-	{
-		uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
-		this->electricalStepsPerCycle = 4.0f * (stepsPerRevolution / (float)fullSteps);
-	}
-	this->stepsPerSecondToRPM = 60.0/stepsPerRevolution;
-	this->RPMToStepsPerSecond = stepsPerRevolution/60.0;
-	this->RPMToStepDelay = STEPGENERATORFREQUENCY/this->RPMToStepsPerSecond;
+	this->updateConversionConstants();
+	this->encoder.setup();
 	this->encoder.setHome();
 
 	if(this->mode)
@@ -1369,15 +1643,14 @@ void uStepper8b::setup(	uint8_t mode = NORMAL,
 	this->checkConnectorOrientation(mode);
 	this->encoder.setHome();
 
+	if(this->mode == NORMAL || this->mode == PID)
+	{
+		this->driver.setCurrent(runCurrent, holdCurrent);
+	}
+
 	if(this->mode == COMPLIANT)
 	{
-		uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
-		uint16_t microstepsPerFullStep = (uint16_t)(stepsPerRevolution / (float)fullSteps + 0.5f);
-		if(microstepsPerFullStep < 1)
-		{
-			microstepsPerFullStep = 1;
-		}
-		this->driver.configureTorqueMode(microstepsPerFullStep);
+		this->driver.configureTorqueMode(this->microSteps);
 		this->encoder.configureFastFilter();
 		this->compliantStepCount = 0;
 		this->compliantRotorOffset = 0.0f;
@@ -1427,7 +1700,9 @@ void uStepper8b::setup(	uint8_t mode = NORMAL,
 	TIMSK3 = (1 << OCIE3A);
 	TCCR3A = (1 << WGM31);
 	TCCR3B = (1 << WGM32) | (1 << WGM33);
+	this->configured = true;
 	sei();
+	return true;
 }
 
 void uStepper8b::enableMotor(void)
@@ -2057,16 +2332,39 @@ void uStepper8b::zeroCompliantPosition(void)
 
 void uStepper8b::setMotorFullSteps(uint16_t fullSteps)
 {
-	if(fullSteps == 0)
+	if(fullSteps == 0 || fullSteps == this->motorFullSteps)
 	{
 		return;
 	}
-	this->motorFullSteps = fullSteps;
-	if(this->stepToAngle > 0.0f)
+	if(!this->configured)
 	{
-		float stepsPerRev = 360.0f / this->stepToAngle;
-		this->electricalStepsPerCycle = 4.0f * (stepsPerRev / (float)fullSteps);
+		this->motorFullSteps = fullSteps;
+		return;
 	}
+	if(this->mode == DROPIN)
+	{
+		return;
+	}
+
+	uint8_t sreg = SREG;
+	cli();
+	if(this->state != STOP || fabs((double)this->currentPidSpeed) > 0.01 ||
+	   (TCCR3B & (1 << CS30)) != 0 || this->pidError != 0)
+	{
+		SREG = sreg;
+		return;
+	}
+
+	uint16_t oldFullSteps = this->motorFullSteps;
+	double scale = (double)fullSteps / (double)oldFullSteps;
+	this->motorFullSteps = fullSteps;
+	if(!this->rescaleStepCoordinates(scale))
+	{
+		this->motorFullSteps = oldFullSteps;
+		SREG = sreg;
+		return;
+	}
+	SREG = sreg;
 }
 
 float uStepper8b::getCompliantLoadAngle(void)
@@ -2198,6 +2496,7 @@ bool uStepper8b::detectStall(void)
 	{
 		this->stall = 0;
 	}
+	return this->stall;
 }
 
 bool uStepper8b::isStalled(float stallSensitivity)
