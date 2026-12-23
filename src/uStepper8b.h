@@ -187,6 +187,8 @@ typedef struct
 #define DROPIN 	1						
 /** Value defining PID mode for normal library functions*/
 #define PID 	2						
+/** Value defining compliant spring position mode */
+#define COMPLIANT 3
 /** Value to put in state variable in order to indicate that the motor should not be running */
 #define STOP 1							
 /** Value to put in state variable in order to indicate that the motor should be accelerating */
@@ -389,6 +391,9 @@ public:
 	 *             This function initializes all the encoder features.
 	 */
 	void setup(void);
+
+	/** Use the AS5600 fast filter (SF=11, ~286 us settling). */
+	void configureFastFilter(void);
 	
 	/**
 	 * @brief      Define new reference(home) position
@@ -454,6 +459,10 @@ public:
 	uint8_t mode;
 
 	volatile uint8_t stepGeneratorDirectionPid;//offset 21
+
+	/** Software count of microsteps issued to the driver in PI/COMPLIANT modes.
+	 *  Updated by stepGenerator.S (offset 22). */
+	volatile int32_t compliantStepCount = 0;//offset 22
 
 	/** This variable contains the number of steps commanded by
 	* external controller, in case of dropin feature */
@@ -576,6 +585,17 @@ public:
 	void pid(float error);
 
 	/**
+	 * @brief      Called from the 500 Hz encoder interrupt in COMPLIANT mode.
+	 */
+	void compliantLoop(void);
+
+	/** Call from loop() in COMPLIANT mode to switch between hold and run current. */
+	void compliantService(void);
+
+	/** Set run and hold current percentages used by compliantService(). */
+	void setCompliantCurrent(uint8_t runPercent, uint8_t holdPercent);
+
+	/**
 	 * @brief      This method handles the actual PID Drop-in controller calculations,
 	 *             if enabled.
 	 */
@@ -613,6 +633,41 @@ public:
 	*
 	*/	
 	bool invertPidDropinDirection;
+
+	/** Compliant spring state (see COMPLIANT mode). */
+	volatile float compliantTargetPosition = 0.0f; // steps, absolute from home
+	volatile float compliantStiffness = 20.0f;     // percent of max run-current torque per degree
+	volatile float compliantTorqueLimit = 100.0f;  // percent of max run-current torque
+	volatile float compliantMaxLoadAngle = 60.0f;  // electrical degrees
+	float compliantKickTorque = 25.0f;             // stiction break assist, percent of run-current torque
+	float compliantKickError = 3.0f;               // only kick near the target, degrees
+	uint8_t compliantRunCurrent = 40;
+	uint8_t compliantHoldCurrent = 15;
+	uint8_t compliantRunCS = 12;                   // TMC22xx current scale code (IRUN)
+	uint8_t compliantHoldCS = 4;                   // TMC22xx current scale code (IHOLD)
+	float compliantHoldScale = 0.385f;             // (holdCS+1)/(runCS+1)
+	volatile bool compliantCurrentHigh = false;
+	volatile bool compliantRecovering = false;
+	volatile uint16_t compliantRecoverTicks = 0;
+	bool compliantDriverOff = false;
+	volatile uint16_t compliantFreewheelTicks = 0;
+	float compliantPrevRotorCw = 0.0f;
+	uint16_t compliantStallTicks = 0;
+	uint16_t compliantKickCooldown = 0;
+	volatile uint8_t compliantKickTicks = 0;
+	float compliantLastRotorCw = 0.0f;
+	volatile float compliantSpringDemand = 0.0f;   // clamped spring torque, % of run current
+	volatile uint16_t compliantMotionTicks = 0;    // >0 while the shaft has recently moved
+	volatile float compliantMotionRefCw = 0.0f;
+	volatile float compliantRotorSlowCw = 0.0f;    // low-pass rotor position for stall detection
+	volatile uint8_t compliantMotionDiv = 0;
+	uint32_t compliantLastCurrentChangeMs = 0;
+	volatile float compliantRotorOffset = 0.0f;    // steps added to encoder position
+	volatile float compliantLoadAngle = 0.0f;      // measured electrical load angle
+	volatile float compliantTorque = 0.0f;         // applied torque, percent of run current
+	int8_t compliantDirSign = 1;                   // encoder sign relative to CW steps
+	uint16_t motorFullSteps = 200;                 // full steps per revolution
+	float electricalStepsPerCycle = 64.0f;         // microsteps per electrical cycle
 
 	/**
 	 * @brief      Constructor of uStepper 8b class
@@ -845,6 +900,33 @@ public:
 	 * @param[in]  holdCurrent Desired brake current setting in percent (0% - 100%)
 	 */
 	void setCurrent(uint8_t runCurrent, uint8_t holdCurrent = 25);
+
+	/** Set the target position in COMPLIANT mode (degrees, absolute from home). */
+	void setCompliantPosition(float degrees);
+
+	/** Set spring stiffness in percent of maximum torque per degree of error. */
+	void setCompliantStiffness(float percentPerDegree);
+
+	/** Set the maximum spring torque in percent of maximum torque (0..100). */
+	void setCompliantTorqueLimit(float percent);
+
+	/** Set the maximum electrical load angle in degrees (0..85). */
+	void setCompliantMaxLoadAngle(float degrees);
+
+	/** Zero the compliant position at the current shaft angle. */
+	void zeroCompliantPosition(void);
+
+	/** Set the motor full steps per revolution (200 default, 400 for 0.9 deg). */
+	void setMotorFullSteps(uint16_t fullSteps);
+
+	/** Last measured electrical load angle in degrees. */
+	float getCompliantLoadAngle(void);
+
+	/** Last commanded spring torque in percent. */
+	float getCompliantTorque(void);
+
+	/** Current target position in degrees. */
+	float getCompliantTarget(void);
 
 	/**
 	 * @brief      Set motor hold current

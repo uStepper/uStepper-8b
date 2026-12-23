@@ -20,6 +20,7 @@
  */
 #include <uStepper8b.h>
 #include <math.h>
+static_assert(__builtin_offsetof(uStepper8b, compliantStepCount) == 22, "stepGenerator.S offset mismatch");
 uStepper8b *pointer;
 volatile int32_t *p __attribute__((used));
 i2cMaster I2C(1);
@@ -136,6 +137,12 @@ void TIMER1_COMPA_vect(void)
 														//behave similar
 
 		pointer->encoder.oldAngle = curAngle;
+
+		if(pointer->mode == COMPLIANT)
+		{
+			pointer->compliantLoop();
+			return;
+		}
 
 		if(pointer->mode == DROPIN)
 		{
@@ -532,6 +539,16 @@ float uStepperEncoder::getSpeed(bool unit)
 	{
 		return this->curSpeed;
 	}
+}
+
+void uStepperEncoder::configureFastFilter(void)
+{
+	// AS5600 CONF: SF=11 (2x oversampling, ~286 us settling instead of 2.2 ms)
+	// and FTH=000. Register 0x07 is the high byte, 0x08 the low byte.
+	uint8_t conf[2] = {0x03, 0x00};
+	TIMSK1 &= ~(1 << OCIE1A);
+	I2C.write(ENCODERADDR, 0x07, 2, conf);
+	TIMSK1 |= (1 << OCIE1A);
 }
 
 void uStepperEncoder::setup()
@@ -1187,6 +1204,56 @@ void uStepper8b::checkConnectorOrientation(uint8_t mode)
 			this->driver.invertDirection();
 		}
 	}
+
+	if(mode == COMPLIANT)
+	{
+		uint8_t rawData[2];
+		uint16_t rawBefore, rawAfter;
+		TIMSK1 &= ~(1 << OCIE1A);
+
+		I2C.read(ENCODERADDR, ANGLE, 2, rawData);
+		rawBefore = (((uint16_t)rawData[0]) << 8) | (uint16_t)rawData[1];
+
+		PORTB &= ~(1 << 2); // DIR low = CW
+		for(i = 0; i < 10; i++)
+		{
+			PORTD |= (1 << 7);
+			delayMicroseconds(1);
+			PORTD &= ~(1 << 7);
+			_delay_ms(10);
+		}
+
+		I2C.read(ENCODERADDR, ANGLE, 2, rawData);
+		rawAfter = (((uint16_t)rawData[0]) << 8) | (uint16_t)rawData[1];
+		int16_t delta = (int16_t)rawAfter - (int16_t)rawBefore;
+		if(delta > 2048)
+		{
+			delta -= 4096;
+		}
+		else if(delta < -2048)
+		{
+			delta += 4096;
+		}
+		if(delta > 0)
+		{
+			this->compliantDirSign = 1;
+		}
+		else if(delta < 0)
+		{
+			this->compliantDirSign = -1;
+		}
+
+		PORTB |= (1 << 2);
+		for(i = 0; i < 10; i++)
+		{
+			PORTD |= (1 << 7);
+			delayMicroseconds(1);
+			PORTD &= ~(1 << 7);
+			_delay_ms(10);
+		}
+
+		TIMSK1 |= (1 << OCIE1A);
+	}
 }
 
 void uStepper8b::setup(	uint8_t mode = NORMAL, 
@@ -1204,6 +1271,7 @@ void uStepper8b::setup(	uint8_t mode = NORMAL,
 	p = &(this->stepsSinceReset);
 	this->pidDisabled = 1;
 	this->mode = mode;
+	this->compliantStepCount = 0;
 	this->encoder.setup();
 
 	this->state = STOP;
@@ -1235,6 +1303,10 @@ void uStepper8b::setup(	uint8_t mode = NORMAL,
 	this->stepConversion = (float)(stepsPerRevolution)/4096.0;	//Calculate conversion coefficient from raw encoder data, to actual moved steps
 	this->angleToStep = ((float)(stepsPerRevolution))/360.0;	//Calculate conversion coefficient from angle to corresponding number of steps
 	this->stepToAngle = 360.0/((float)(stepsPerRevolution));	//Calculate conversion coefficient from steps to corresponding angle
+	{
+		uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+		this->electricalStepsPerCycle = 4.0f * (stepsPerRevolution / (float)fullSteps);
+	}
 	this->stepsPerSecondToRPM = 60.0/stepsPerRevolution;
 	this->RPMToStepsPerSecond = stepsPerRevolution/60.0;
 	this->RPMToStepDelay = STEPGENERATORFREQUENCY/this->RPMToStepsPerSecond;
@@ -1296,6 +1368,57 @@ void uStepper8b::setup(	uint8_t mode = NORMAL,
 
 	this->checkConnectorOrientation(mode);
 	this->encoder.setHome();
+
+	if(this->mode == COMPLIANT)
+	{
+		uint16_t fullSteps = this->motorFullSteps ? this->motorFullSteps : 200;
+		uint16_t microstepsPerFullStep = (uint16_t)(stepsPerRevolution / (float)fullSteps + 0.5f);
+		if(microstepsPerFullStep < 1)
+		{
+			microstepsPerFullStep = 1;
+		}
+		this->driver.configureTorqueMode(microstepsPerFullStep);
+		this->encoder.configureFastFilter();
+		this->compliantStepCount = 0;
+		this->compliantRotorOffset = 0.0f;
+		this->compliantTargetPosition = 0.0f;
+		this->compliantLoadAngle = 0.0f;
+		this->compliantTorque = 0.0f;
+		this->compliantSpringDemand = 0.0f;
+		this->compliantStallTicks = 0;
+		this->compliantKickCooldown = 0;
+		this->compliantKickTicks = 0;
+		this->compliantRecovering = false;
+		this->compliantRecoverTicks = 0;
+		this->compliantDriverOff = false;
+		this->compliantFreewheelTicks = 0;
+		this->compliantPrevRotorCw = 0.0f;
+		this->compliantLastRotorCw = 0.0f;
+		this->compliantMotionTicks = 0;
+		this->compliantMotionRefCw = 0.0f;
+		this->compliantRotorSlowCw = 0.0f;
+		this->compliantMotionDiv = 0;
+		this->compliantRunCurrent = runCurrent;
+		this->compliantHoldCurrent = holdCurrent;
+		{
+			uint8_t runCS = (uint8_t)((float)runCurrent * 0.31f);
+			uint8_t holdCS = (uint8_t)((float)holdCurrent * 0.31f);
+			this->compliantRunCS = runCS > 31 ? 31 : runCS;
+			this->compliantHoldCS = holdCS > 31 ? 31 : holdCS;
+			this->compliantHoldScale = (float)(this->compliantHoldCS + 1) /
+									   (float)(this->compliantRunCS + 1);
+		}
+		this->compliantCurrentHigh = false;
+		this->compliantLastCurrentChangeMs = millis();
+		this->state = STOP;
+		this->continous = 0;
+		this->pidError = 0;
+		this->stepGeneratorDirectionPid = CW;
+		this->stepDelay = 4;
+		this->currentPidSpeed = 0.0f;
+		this->currentPidAcceleration = 0.0f;
+		this->driver.setCurrent(holdCurrent, holdCurrent);
+	}
 
 	this->pidDisabled = 0;
 	TCNT3 = 0;
@@ -1573,6 +1696,392 @@ void uStepper8b::pid(float error)
 		pointer->stepDelay = 20000;
 		sei();
 	}
+}
+
+void uStepper8b::compliantLoop(void)
+{
+	const float PI_F = 3.14159265f;
+	const uint32_t STEP_DELAY = 4UL; // 25 kHz max step rate from the 100 kHz timer
+
+	float rotorSteps = (float)this->encoder.angleMoved * this->stepConversion;
+	float rotorCw = (float)this->compliantDirSign * rotorSteps;
+	this->compliantPrevRotorCw = rotorCw;
+	this->compliantRotorSlowCw += (rotorCw - this->compliantRotorSlowCw) * 0.08f;
+	float targetCw = (float)this->compliantDirSign * this->compliantTargetPosition;
+	float errorSteps = targetCw - rotorCw;
+	float errorDeg = errorSteps * this->stepToAngle;
+
+	// Motion detector for the idle/run current switch. Evaluated every 16 ms
+	// with a slight leak so encoder jitter does not accumulate. The 0.45 deg
+	// threshold is well above the AS5600 fast-filter noise (sigma ~0.04 deg)
+	// so a stationary shaft does not pulse the run current.
+	this->compliantMotionDiv++;
+	if(this->compliantMotionDiv >= 8)
+	{
+		this->compliantMotionDiv = 0;
+		float deltaCw = rotorCw - this->compliantMotionRefCw;
+		if(fabsf(deltaCw) * this->stepToAngle > 0.45f)
+		{
+			this->compliantMotionRefCw = rotorCw;
+			this->compliantMotionTicks = 60; // about 120 ms
+		}
+		else
+		{
+			this->compliantMotionRefCw += deltaCw * 0.2f;
+		}
+	}
+	if(this->compliantMotionTicks > 0)
+	{
+		this->compliantMotionTicks--;
+	}
+
+	float limit = this->compliantTorqueLimit;
+	if(limit < 0.0f) limit = 0.0f;
+	if(limit > 100.0f) limit = 100.0f;
+
+	// Spring torque in percent of the run-current maximum torque. The load
+	// angle is compensated for the active current scale below so the spring
+	// keeps its stiffness when the current is reduced at standstill.
+	float torque = errorDeg * this->compliantStiffness;
+	if(torque > limit) torque = limit;
+	else if(torque < -limit) torque = -limit;
+	this->compliantSpringDemand = torque;
+
+	// Stiction-break assist: only when the shaft is stationary close to the
+	// target and the spring torque alone cannot overcome static friction/detents.
+	if(this->compliantKickCooldown > 0)
+	{
+		this->compliantKickCooldown--;
+	}
+	if(this->compliantKickTicks > 0)
+	{
+		if(!this->compliantRecovering)
+		{
+			torque += (errorDeg > 0.0f) ? this->compliantKickTorque : -this->compliantKickTorque;
+		}
+		this->compliantKickTicks--;
+	}
+	else
+	{
+		bool nearTarget = !this->compliantRecovering && limit > 0.0f &&
+						  this->compliantStiffness > 0.0f &&
+						  fabsf(errorDeg) > 0.30f && fabsf(errorDeg) < this->compliantKickError;
+		if(nearTarget)
+		{
+			// Use the low-pass rotor position so encoder noise does not look
+			// like motion; a genuine displacement resets the stall timer.
+			if(fabsf(this->compliantRotorSlowCw - this->compliantLastRotorCw) * this->stepToAngle > 0.15f)
+			{
+				this->compliantLastRotorCw = this->compliantRotorSlowCw;
+				this->compliantStallTicks = 0;
+			}
+			else if(this->compliantStallTicks < 1000)
+			{
+				this->compliantStallTicks++;
+			}
+			if(this->compliantStallTicks >= 150 && this->compliantKickCooldown == 0)
+			{
+				this->compliantKickTicks = 10;
+				this->compliantKickCooldown = 150;
+				this->compliantStallTicks = 0;
+				this->compliantLastRotorCw = this->compliantRotorSlowCw;
+			}
+		}
+		else
+		{
+			this->compliantStallTicks = 0;
+			this->compliantLastRotorCw = this->compliantRotorSlowCw;
+		}
+	}
+
+	// Keep the kick inside the configured torque limit as well.
+	if(torque > limit) torque = limit;
+	else if(torque < -limit) torque = -limit;
+	if(torque > 100.0f) torque = 100.0f;
+	else if(torque < -100.0f) torque = -100.0f;
+
+	// With a reduced hold current the same physical torque needs a larger
+	// electrical load angle. Compensate up to the available torque scale; above
+	// that the spring saturates at the hold current's maximum torque.
+	float currentScale = this->compliantCurrentHigh ? 1.0f : this->compliantHoldScale;
+	if(currentScale < 0.01f) currentScale = 0.01f;
+	float ratio = (torque * 0.01f) / currentScale;
+	if(ratio > 0.9999f) ratio = 0.9999f;
+	else if(ratio < -0.9999f) ratio = -0.9999f;
+
+	float loadAngle = asinf(ratio);
+	float maxLoad = this->compliantMaxLoadAngle * (PI_F / 180.0f);
+	if(loadAngle > maxLoad) loadAngle = maxLoad;
+	else if(loadAngle < -maxLoad) loadAngle = -maxLoad;
+	float appliedTorque = sinf(loadAngle) * currentScale * 100.0f;
+
+	float loadSteps = loadAngle * this->electricalStepsPerCycle / (2.0f * PI_F);
+	float rotorAdjusted = rotorCw + this->compliantRotorOffset;
+	float desired = rotorAdjusted + loadSteps;
+
+	cli();
+	int32_t currentCount = this->compliantStepCount;
+	float actualLoadAngle = ((float)currentCount - rotorAdjusted) * 360.0f / this->electricalStepsPerCycle;
+	if(fabsf(actualLoadAngle) > 80.0f)
+	{
+		if(!this->compliantRecovering)
+		{
+			this->compliantRecoverTicks = 10; // brief catch-up window (20 ms)
+		}
+		this->compliantRecovering = true;
+	}
+	if(this->compliantRecovering)
+	{
+		// The commanded vector has fallen far behind the rotor (a hard
+		// back-drive). Stop pushing briefly and let the step follower catch up
+		// before the load angle crosses 90 degrees and torque reverses.
+		desired = rotorAdjusted;
+		appliedTorque = 0.0f;
+		this->compliantSpringDemand = 0.0f;
+		if(this->compliantRecoverTicks > 0)
+		{
+			this->compliantRecoverTicks--;
+		}
+		if(fabsf(actualLoadAngle) < 15.0f || this->compliantRecoverTicks == 0)
+		{
+			this->compliantRecovering = false;
+		}
+	}
+	int32_t targetCount = (int32_t)(desired >= 0.0f ? desired + 0.5f : desired - 0.5f);
+	int32_t delta = targetCount - currentCount;
+	bool timerRunning = (TCCR3B & (1 << CS30)) != 0;
+
+	if(delta != 0)
+	{
+		uint32_t steps = (delta > 0) ? (uint32_t)delta : (uint32_t)(-delta);
+		uint32_t window = steps * STEP_DELAY + 1UL;
+		if(window > 255UL) window = 255UL;
+		if(window < STEP_DELAY + 1UL) window = STEP_DELAY + 1UL;
+
+		this->stepGeneratorDirectionPid = (delta > 0) ? CW : CCW;
+		this->stepDelay = STEP_DELAY;
+		this->pidError = (uint8_t)window;
+		this->state = STOP;
+		if(!timerRunning)
+		{
+			this->cntSinceLastStep = 0;
+		}
+		TCCR3B |= (1 << CS30);
+	}
+	else
+	{
+		this->pidError = 0;
+		this->state = STOP;
+		TCCR3B &= ~(1 << CS30);
+	}
+
+	this->compliantLoadAngle = (float)(currentCount - rotorAdjusted) * 360.0f / this->electricalStepsPerCycle;
+	this->compliantTorque = appliedTorque;
+	this->currentPidError = errorSteps;
+	sei();
+}
+
+void uStepper8b::compliantService(void)
+{
+	if(this->mode != COMPLIANT)
+	{
+		return;
+	}
+
+	uint32_t now = millis();
+
+	// During a hard back-drive recovery the field cannot follow the rotor at
+	// 500 Hz without >90 deg lag (which would reverse torque and accelerate the
+	// rotor). Disable the power stage for true freewheel until the rotor slows
+	// down and the field has caught up, then restore hold current.
+	if(this->compliantRecovering)
+	{
+		if(!this->compliantDriverOff)
+		{
+			this->driver.disableDriver();
+			this->compliantDriverOff = true;
+			this->compliantCurrentHigh = false;
+			this->compliantLastCurrentChangeMs = now;
+		}
+		return;
+	}
+	if(this->compliantDriverOff)
+	{
+		this->driver.enableDriver();
+		this->compliantDriverOff = false;
+		this->compliantCurrentHigh = false;
+		this->compliantLastCurrentChangeMs = now;
+		this->driver.setCurrent(this->compliantHoldCurrent, this->compliantHoldCurrent);
+		return;
+	}
+
+	// With identical run and hold current there is nothing to switch.
+	if(this->compliantRunCS == this->compliantHoldCS)
+	{
+		if(this->compliantCurrentHigh)
+		{
+			this->compliantCurrentHigh = false;
+		}
+		return;
+	}
+
+	float springDemand = fabsf(this->compliantSpringDemand);
+	float maxLoadSin = sinf(this->compliantMaxLoadAngle * (3.14159265f / 180.0f));
+	float holdCap = this->compliantHoldScale * maxLoadSin * 100.0f;
+	bool active = (this->compliantMotionTicks > 0);
+	bool high = this->compliantCurrentHigh;
+
+	if(!high)
+	{
+		// A larger target step or a real motion starts immediately with run
+		// current; a static spring torque that the hold current can supply
+		// comfortably stays in hold current.
+		if(active || springDemand > holdCap * 0.95f)
+		{
+			high = true;
+		}
+	}
+	else
+	{
+		// Drop back to hold current only when the shaft is stationary and the
+		// spring demand is inside what the hold current can deliver.
+		if(!active && springDemand < holdCap * 0.88f)
+		{
+			if((uint32_t)(now - this->compliantLastCurrentChangeMs) > 60UL)
+			{
+				high = false;
+			}
+		}
+	}
+
+	if(high != this->compliantCurrentHigh)
+	{
+		this->compliantCurrentHigh = high;
+		this->compliantLastCurrentChangeMs = now;
+		uint8_t current = high ? this->compliantRunCurrent : this->compliantHoldCurrent;
+		this->driver.setCurrent(current, current);
+	}
+}
+
+void uStepper8b::setCompliantCurrent(uint8_t runPercent, uint8_t holdPercent)
+{
+	this->compliantRunCurrent = runPercent;
+	this->compliantHoldCurrent = holdPercent;
+	uint8_t runCS = (uint8_t)((float)runPercent * 0.31f);
+	uint8_t holdCS = (uint8_t)((float)holdPercent * 0.31f);
+	this->compliantRunCS = runCS > 31 ? 31 : runCS;
+	this->compliantHoldCS = holdCS > 31 ? 31 : holdCS;
+	this->compliantHoldScale = (float)(this->compliantHoldCS + 1) /
+							   (float)(this->compliantRunCS + 1);
+	if(this->mode == COMPLIANT)
+	{
+		this->compliantCurrentHigh = false;
+		this->compliantLastCurrentChangeMs = millis();
+		this->driver.setCurrent(holdPercent, holdPercent);
+	}
+}
+
+void uStepper8b::setCompliantPosition(float degrees)
+{
+	cli();
+	this->compliantTargetPosition = degrees * this->angleToStep;
+	this->compliantMotionRefCw = (float)this->compliantDirSign *
+								 (float)this->encoder.angleMoved * this->stepConversion;
+	this->compliantMotionTicks = 100;
+	sei();
+}
+
+void uStepper8b::setCompliantStiffness(float percentPerDegree)
+{
+	if(percentPerDegree < 0.0f) percentPerDegree = 0.0f;
+	this->compliantStiffness = percentPerDegree;
+}
+
+void uStepper8b::setCompliantTorqueLimit(float percent)
+{
+	if(percent < 0.0f) percent = 0.0f;
+	if(percent > 100.0f) percent = 100.0f;
+	this->compliantTorqueLimit = percent;
+}
+
+void uStepper8b::setCompliantMaxLoadAngle(float degrees)
+{
+	if(degrees < 0.0f) degrees = 0.0f;
+	if(degrees > 85.0f) degrees = 85.0f;
+	this->compliantMaxLoadAngle = degrees;
+}
+
+void uStepper8b::zeroCompliantPosition(void)
+{
+	if(this->mode != COMPLIANT)
+	{
+		return;
+	}
+
+	cli();
+	float rotorBefore = (float)this->compliantDirSign * (float)this->encoder.angleMoved * this->stepConversion;
+	this->pidError = 0;
+	TCCR3B &= ~(1 << CS30);
+	sei();
+
+	this->encoder.setHome();
+
+	cli();
+	this->compliantRotorOffset += rotorBefore;
+	this->compliantTargetPosition = 0.0f;
+	this->compliantLoadAngle = 0.0f;
+	this->compliantTorque = 0.0f;
+	this->compliantSpringDemand = 0.0f;
+	this->compliantStallTicks = 0;
+	this->compliantKickCooldown = 0;
+	this->compliantKickTicks = 0;
+	this->compliantRecovering = false;
+	this->compliantRecoverTicks = 0;
+	if(this->compliantDriverOff)
+	{
+		this->driver.enableDriver();
+		this->compliantDriverOff = false;
+	}
+	this->compliantFreewheelTicks = 0;
+	this->compliantPrevRotorCw = 0.0f;
+	this->compliantLastRotorCw = 0.0f;
+	this->compliantMotionTicks = 0;
+	this->compliantMotionRefCw = 0.0f;
+	this->compliantRotorSlowCw = 0.0f;
+	this->compliantMotionDiv = 0;
+	this->compliantLastCurrentChangeMs = millis();
+	this->pidError = 0;
+	this->state = STOP;
+	sei();
+}
+
+void uStepper8b::setMotorFullSteps(uint16_t fullSteps)
+{
+	if(fullSteps == 0)
+	{
+		return;
+	}
+	this->motorFullSteps = fullSteps;
+	if(this->stepToAngle > 0.0f)
+	{
+		float stepsPerRev = 360.0f / this->stepToAngle;
+		this->electricalStepsPerCycle = 4.0f * (stepsPerRev / (float)fullSteps);
+	}
+}
+
+float uStepper8b::getCompliantLoadAngle(void)
+{
+	return this->compliantLoadAngle;
+}
+
+float uStepper8b::getCompliantTorque(void)
+{
+	return this->compliantTorque;
+}
+
+float uStepper8b::getCompliantTarget(void)
+{
+	return this->compliantTargetPosition * this->stepToAngle;
 }
 
 void uStepper8b::disablePid(void)

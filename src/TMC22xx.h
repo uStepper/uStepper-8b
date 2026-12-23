@@ -282,6 +282,14 @@ public:
 	*/	
 	void setup(void);
 
+	/** Configure the given microsteps per full step, SpreadCycle and no
+	 *  interpolation for the load-angle compliant controller. */
+	void configureTorqueMode(uint16_t microstepsPerFullStep = 16);
+
+	/** Read a TMC22xx register over the single-wire UART. Returns true when a
+	 *  valid reply (CRC and address match) was received. */
+	bool readRegister(uint8_t address, int32_t *value);
+
 	/**
 	* @brief      Disable the stepper motor driver - TMC22xx.
 	*
@@ -364,7 +372,6 @@ protected:
 	uint8_t holdCurrent;
 
 	void writeRegister(uint8_t address, int32_t value);
-	void readRegister(uint8_t address, int32_t *value);
 	uint8_t calcCRC(uint8_t datagram[], uint8_t len);
 	void uartInit(void);
 	void uartSendByte(uint8_t value);
